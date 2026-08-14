@@ -25,6 +25,7 @@
 #include <ftxui/dom/table.hpp>
 #include <ftxui/screen/color.hpp>
 #include <ftxui/screen/screen.hpp>
+#include <ftxui/screen/terminal.hpp>
 
 namespace einheit::cli::render {
 namespace {
@@ -213,6 +214,16 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
   const std::size_t budget = caps.width > 0 ? caps.width : 80;
   auto visible = ChooseVisible(t, caps, budget);
 
+  // `Dimension::Fit`'s extend_beyond_screen flag only lifts the
+  // *height* clamp; the width is always capped at Terminal::Size(),
+  // which falls back to 80 whenever stdout is not a tty. Without this
+  // a piped or redirected table was silently cut mid-cell — and a MAC
+  // address clipped to sixteen characters still looks like a MAC
+  // address, which is the worst possible way to be wrong. Point the
+  // fallback at the width the caller actually asked for.
+  Terminal::SetFallbackSize({static_cast<int>(budget),
+                             caps.height > 0 ? caps.height : 25});
+
   auto element = BuildFtxuiTable(t, caps, theme, visible);
   // extend_beyond_screen: a table's height is its content, not the
   // terminal's — FTXUI otherwise clamps to the tty size (80x24 when
@@ -223,6 +234,18 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
       Dimension::Fit(element, /*extend_beyond_screen=*/true));
   Render(screen, element);
   out << screen.ToString() << '\n';
+
+  // Everything low-priority has already been dropped and it still
+  // does not fit: the columns that are left will be cut. Say so —
+  // truncation the reader cannot see is indistinguishable from data.
+  const auto widths = ColumnWidthsFor(t, caps, visible);
+  const auto needed = TotalRenderedWidth(widths);
+  if (needed > budget) {
+    out << std::format(
+        "  (clipped: {} columns needed, {} available — widen the "
+        "terminal or use --format json)\n",
+        needed, budget);
+  }
 }
 
 }  // namespace
@@ -354,6 +377,39 @@ auto ClearScreen(std::ostream &out, const TerminalCaps &caps)
   out << "\x1b[2J\x1b[H";
 }
 
+namespace {
+
+/// Break `text` on word boundaries so nothing longer than `width` is
+/// ever emitted. An error box is the one place where the words that
+/// tell an operator what to do next actually live; the box used to cut
+/// them at the terminal edge, so a long hint arrived as half a
+/// sentence with no sign that the rest existed.
+auto WrapWords(const std::string &text, std::size_t width)
+    -> std::vector<std::string> {
+  if (width < 16) width = 16;
+  std::vector<std::string> lines;
+  std::string line;
+  std::size_t i = 0;
+  while (i <= text.size()) {
+    const auto space = text.find(' ', i);
+    const auto word = text.substr(
+        i, space == std::string::npos ? std::string::npos : space - i);
+    if (!line.empty() && line.size() + 1 + word.size() > width) {
+      lines.push_back(line);
+      line.clear();
+    }
+    if (!line.empty()) line += ' ';
+    line += word;
+    if (space == std::string::npos) break;
+    i = space + 1;
+  }
+  if (!line.empty()) lines.push_back(line);
+  if (lines.empty()) lines.emplace_back();
+  return lines;
+}
+
+}  // namespace
+
 auto RenderError(const std::string &code, const std::string &message,
                  const std::string &hint, Renderer &renderer)
     -> void {
@@ -362,11 +418,18 @@ auto RenderError(const std::string &code, const std::string &message,
   const auto &theme = renderer.GetTheme();
   const bool colorful =
       !caps.force_plain && caps.colors != ColorDepth::None;
+  const std::size_t budget = caps.width > 0 ? caps.width : 80;
+  // Two border columns, two padding columns, and the "hint: " label.
+  const std::size_t text_width = budget > 12 ? budget - 10 : 16;
 
   if (!caps.unicode) {
-    renderer.Out() << std::format("[FAIL] {}: {}\n", code, message);
-    if (!hint.empty()) {
-      renderer.Out() << std::format("       hint: {}\n", hint);
+    for (const auto &l : WrapWords(std::format("{}: {}", code, message),
+                                   text_width)) {
+      renderer.Out() << "[FAIL] " << l << "\n";
+    }
+    for (const auto &l : WrapWords(hint, text_width)) {
+      if (hint.empty()) break;
+      renderer.Out() << "       hint: " << l << "\n";
     }
     return;
   }
@@ -377,21 +440,28 @@ auto RenderError(const std::string &code, const std::string &message,
           (colorful ? color(theme.bad) : nothing),
       text(code) | bold,
   }));
-  lines.push_back(text(message) |
-                  (colorful ? color(theme.bad) : nothing));
+  for (const auto &l : WrapWords(message, text_width)) {
+    lines.push_back(text(l) |
+                    (colorful ? color(theme.bad) : nothing));
+  }
   if (!hint.empty()) {
     lines.push_back(text(""));
-    lines.push_back(
-        hbox({text("hint: ") | bold |
-                  (colorful ? color(theme.warn) : nothing),
-              text(hint) |
-                  (colorful ? color(theme.warn) : nothing)}));
+    const auto wrapped = WrapWords(hint, text_width - 6);
+    for (std::size_t i = 0; i < wrapped.size(); ++i) {
+      lines.push_back(hbox(
+          {text(i == 0 ? "hint: " : "      ") | bold |
+               (colorful ? color(theme.warn) : nothing),
+           text(wrapped[i]) |
+               (colorful ? color(theme.warn) : nothing)}));
+    }
   }
 
   Element body = vbox(std::move(lines));
   Element framed =
       body | borderRounded |
       (colorful ? color(theme.bad) : nothing);
+  Terminal::SetFallbackSize({static_cast<int>(budget),
+                             caps.height > 0 ? caps.height : 25});
   auto screen = Screen::Create(
       Dimension::Fit(framed, /*extend_beyond_screen=*/true),
       Dimension::Fit(framed, /*extend_beyond_screen=*/true));

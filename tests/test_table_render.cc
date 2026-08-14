@@ -128,4 +128,114 @@ TEST(TableRender, NoUnicodeWhenPlain) {
   EXPECT_FALSE(s.empty());
 }
 
+// -- width honesty ----------------------------------------------------
+//
+// FTXUI's `Dimension::Fit(element, extend_beyond_screen)` only lifts
+// the *height* clamp; the width was always capped at the real
+// terminal, which falls back to 80 columns whenever stdout is not a
+// tty. So a redirected or piped table was cut mid-cell — and a MAC
+// address clipped to sixteen characters still looks like a MAC
+// address. Two properties hold that shut: the caller's width is the
+// width, and when even that is not enough, the clipping is announced.
+
+auto WideTable() -> Table {
+  Table t;
+  AddColumn(t, "MAC", Align::Left, Priority::High);
+  AddColumn(t, "ADDRESS", Align::Left, Priority::High);
+  AddColumn(t, "NOTE", Align::Left, Priority::High);
+  AddRow(t, {Cell{"aa:bb:cc:dd:ee:01"}, Cell{"10.10.0.101"},
+             Cell{"a description long enough to matter here"}});
+  return t;
+}
+
+TEST(TableWidth, TheCallersWidthIsTheWidth) {
+  std::ostringstream out;
+  auto caps = PlainCaps(140);
+  Render(WideTable(), out, caps);
+  const auto text = out.str();
+  EXPECT_NE(text.find("aa:bb:cc:dd:ee:01"), std::string::npos)
+      << "the MAC was cut even though 140 columns were asked for:\n"
+      << text;
+  EXPECT_NE(text.find("a description long enough to matter here"),
+            std::string::npos);
+  EXPECT_EQ(text.find("clipped"), std::string::npos)
+      << "nothing was clipped, so nothing should say so";
+}
+
+TEST(TableWidth, ClippingIsAnnouncedWhenItCannotBeAvoided) {
+  std::ostringstream out;
+  // Every column is High priority, so none can be dropped and the
+  // content genuinely does not fit.
+  auto caps = PlainCaps(30);
+  Render(WideTable(), out, caps);
+  const auto text = out.str();
+  EXPECT_NE(text.find("clipped"), std::string::npos)
+      << "silent truncation is indistinguishable from data:\n"
+      << text;
+  EXPECT_NE(text.find("30 available"), std::string::npos) << text;
+}
+
+TEST(TableWidth, DroppingLowPriorityColumnsStillCountsAsFitting) {
+  Table t;
+  AddColumn(t, "MAC", Align::Left, Priority::High);
+  AddColumn(t, "ADDRESS", Align::Left, Priority::High);
+  AddColumn(t, "COMMENT", Align::Left, Priority::Low);
+  AddRow(t, {Cell{"aa:bb:cc:dd:ee:01"}, Cell{"10.10.0.101"},
+             Cell{"a long comment that has to go somewhere"}});
+  std::ostringstream out;
+  auto caps = PlainCaps(44);
+  Render(t, out, caps);
+  const auto text = out.str();
+  EXPECT_EQ(text.find("COMMENT"), std::string::npos)
+      << "the droppable column should have been dropped";
+  EXPECT_NE(text.find("aa:bb:cc:dd:ee:01"), std::string::npos)
+      << text;
+  EXPECT_EQ(text.find("clipped"), std::string::npos)
+      << "dropping a column is not clipping one:\n" << text;
+}
+
+// -- errors that fit ---------------------------------------------------
+//
+// The error box is where the words telling an operator what to do next
+// live. It used to cut them at the terminal edge with nothing to
+// signal that the rest existed, so a long hint arrived as half a
+// sentence — worst of all on the anti-lockout path, where the hint is
+// the recovery procedure.
+
+TEST(ErrorBox, TheHintSurvivesANarrowTerminal) {
+  const std::string hint =
+      "start it (systemctl start f-confd), or use `apply system` and "
+      "accept that a change which severs your access will not be "
+      "rolled back";
+  std::ostringstream out;
+  auto caps = ColorCaps(78);
+  Renderer r(out, caps);
+  RenderError("no_confd", "the revert timer lives in f-confd", hint,
+              r);
+  const auto text = out.str();
+  for (const char *word :
+       {"systemctl", "severs", "rolled", "back"}) {
+    EXPECT_NE(text.find(word), std::string::npos)
+        << "'" << word << "' was cut off:\n"
+        << text;
+  }
+}
+
+TEST(ErrorBox, PlainModeWrapsToo) {
+  std::ostringstream out;
+  auto caps = PlainCaps(60);
+  Renderer r(out, caps);
+  RenderError(
+      "code",
+      "a message long enough that it cannot possibly fit inside "
+      "sixty columns without being broken across lines",
+      "and a hint that is also far too long for one line of a narrow "
+      "terminal window",
+      r);
+  const auto text = out.str();
+  EXPECT_NE(text.find("broken across lines"), std::string::npos)
+      << text;
+  EXPECT_NE(text.find("terminal window"), std::string::npos) << text;
+}
+
 }  // namespace einheit::cli::render

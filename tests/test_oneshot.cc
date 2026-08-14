@@ -133,4 +133,55 @@ TEST(RunOneshot, LocalExitHandledInline) {
   EXPECT_FALSE(r->response.has_value());
 }
 
+// -- framework-local verbs in a one-shot invocation -------------------
+//
+// These used to fall straight through Dispatch: nothing printed, exit
+// status 0. `einheit-f watch show leases` over SSH — the way an
+// operator away from the box would use it — therefore looked like a
+// network with nothing on it. A one-shot must either do the thing or
+// say it cannot; it may never quietly do neither.
+
+TEST(RunOneshot, InteractiveOnlyVerbsAreRefusedNotIgnored) {
+  einheit::cli::testing::FakeDaemon daemon(
+      [](const protocol::Request &) { return protocol::Response{}; });
+  auto [s, ok] = BuildShell(daemon);
+  ASSERT_TRUE(ok);
+
+  for (const char *verb : {"help", "history", "alias"}) {
+    auto r = RunOneshot(s, {verb});
+    ASSERT_FALSE(r.has_value())
+        << verb << " silently did nothing and reported success";
+    EXPECT_NE(r.error().message.find("interactive"),
+              std::string::npos)
+        << verb << ": " << r.error().message;
+  }
+}
+
+TEST(RunOneshot, WatchWithoutATopicFailsRatherThanHanging) {
+  einheit::cli::testing::FakeDaemon daemon(
+      [](const protocol::Request &) { return protocol::Response{}; });
+  auto [s, ok] = BuildShell(daemon);
+  ASSERT_TRUE(ok);
+
+  // NoopAdapter declares no topics, so the watch has nothing to
+  // subscribe to. The failure must reach the exit status.
+  auto r = RunOneshot(s, {"watch", "show", "status", "1s"});
+  ASSERT_FALSE(r.has_value());
+  EXPECT_NE(r.error().message.find("no topics"), std::string::npos)
+      << r.error().message;
+}
+
+TEST(RunOneshot, WatchNamesTheCommandItCannotFind) {
+  einheit::cli::testing::FakeDaemon daemon(
+      [](const protocol::Request &) { return protocol::Response{}; });
+  auto [s, ok] = BuildShell(daemon);
+  ASSERT_TRUE(ok);
+
+  auto r = RunOneshot(s, {"watch", "show", "nonsense"});
+  ASSERT_FALSE(r.has_value());
+  EXPECT_NE(r.error().message.find("show nonsense"),
+            std::string::npos)
+      << r.error().message;
+}
+
 }  // namespace einheit::cli::shell

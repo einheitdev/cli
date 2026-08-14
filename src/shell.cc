@@ -14,6 +14,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <exception>
@@ -406,6 +408,145 @@ auto HandshakeCatalog(Shell &s) -> int {
   return MergeCatalog(s.tree, ParseKv(resp->data));
 }
 
+// -- watch ------------------------------------------------------------
+//
+// `watch` had two lies in it. It printed "Ctrl-C to abort early" while
+// the interactive shell's SIGINT shield swallowed the signal, so the
+// only way out was to sit through the window; and the window was ten
+// seconds, which is shorter than the time between plugging a board in
+// and its first DHCP request. Both are fixed here: Ctrl-C is routed to
+// a stop flag for the duration of the watch, and the window is the
+// caller's to choose.
+
+/// Where a watch-scoped SIGINT lands. A pointer rather than a flag so
+/// nothing outside an active watch is disturbed.
+std::atomic<bool> *g_watch_stop = nullptr;
+
+/// Route SIGINT to the running watch loop's stop flag, and put the
+/// previous disposition back afterwards. Storing to a lock-free
+/// atomic is async-signal-safe.
+class ScopedWatchInterrupt {
+ public:
+  explicit ScopedWatchInterrupt(std::atomic<bool> *stop) {
+    g_watch_stop = stop;
+    struct sigaction act {};
+    act.sa_handler = [](int) {
+      if (g_watch_stop != nullptr) g_watch_stop->store(true);
+    };
+    // Deliberately no SA_RESTART: the handler should also break a
+    // blocking read rather than have it resume.
+    act.sa_flags = 0;
+    ::sigaction(SIGINT, &act, &prev_);
+  }
+  ~ScopedWatchInterrupt() {
+    ::sigaction(SIGINT, &prev_, nullptr);
+    g_watch_stop = nullptr;
+  }
+  ScopedWatchInterrupt(const ScopedWatchInterrupt &) = delete;
+  auto operator=(const ScopedWatchInterrupt &)
+      -> ScopedWatchInterrupt & = delete;
+
+ private:
+  struct sigaction prev_ {};
+};
+
+/// Parse `30s`, `5m`, `2h` or a bare number of seconds. `0` means "no
+/// limit", which is what an operator waiting for hardware wants.
+auto ParseWatchWindow(const std::string &tok)
+    -> std::optional<std::chrono::milliseconds> {
+  if (tok.empty()) return std::nullopt;
+  std::size_t digits = 0;
+  while (digits < tok.size() &&
+         std::isdigit(static_cast<unsigned char>(tok[digits])) != 0) {
+    ++digits;
+  }
+  if (digits == 0) return std::nullopt;
+  const auto suffix = tok.substr(digits);
+  long long mult = 1;
+  if (suffix.empty() || suffix == "s") {
+    mult = 1;
+  } else if (suffix == "m") {
+    mult = 60;
+  } else if (suffix == "h") {
+    mult = 3600;
+  } else {
+    return std::nullopt;
+  }
+  long long value = 0;
+  try {
+    value = std::stoll(tok.substr(0, digits));
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
+  return std::chrono::milliseconds(value * mult * 1000);
+}
+
+/// Run `watch <command...> [window]`. Shared by the interactive shell
+/// and one-shot invocations so `einheit-f watch show leases` over SSH
+/// behaves the same as typing it at the prompt.
+auto RunWatchCommand(Shell &s, const std::vector<std::string> &args,
+                     render::Renderer &renderer)
+    -> std::expected<void, std::string> {
+  if (args.empty()) {
+    return std::unexpected(
+        "usage: watch <command...> [window] — e.g. "
+        "`watch show leases 5m`");
+  }
+  auto tokens = args;
+  // A trailing duration is the window; anything else is part of the
+  // command. `watch show log 20` is ambiguous by construction, so the
+  // duration is only taken when what is left still names a command.
+  std::optional<std::chrono::milliseconds> window;
+  if (tokens.size() > 1) {
+    if (auto parsed = ParseWatchWindow(tokens.back()); parsed) {
+      std::string shorter;
+      for (std::size_t i = 0; i + 1 < tokens.size(); ++i) {
+        if (i > 0) shorter += ' ';
+        shorter += tokens[i];
+      }
+      if (s.tree.by_path.count(shorter) != 0) {
+        window = *parsed;
+        tokens.pop_back();
+      }
+    }
+  }
+
+  std::string inner_path;
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    if (i > 0) inner_path += ' ';
+    inner_path += tokens[i];
+  }
+  auto it = s.tree.by_path.find(inner_path);
+  if (it == s.tree.by_path.end()) {
+    return std::unexpected(
+        std::format("no such command '{}'", inner_path));
+  }
+
+  // No window given: run until interrupted when there is somebody at
+  // the terminal to interrupt it, and a bounded one otherwise so a
+  // scripted `watch` cannot hang a pipeline forever.
+  const auto effective =
+      window.value_or(s.caps.is_tty ? std::chrono::milliseconds(0)
+                                    : std::chrono::milliseconds(30'000));
+
+  watch::WatchContext wctx;
+  wctx.tx = s.tx.get();
+  wctx.adapter = s.adapter.get();
+  wctx.spec = &it->second;
+  wctx.renderer = &renderer;
+  std::atomic<bool> stop{false};
+  ScopedWatchInterrupt interrupt(&stop);
+  std::cerr << std::format(
+      "watching `{}` — {}. Ctrl-C to stop.\n", inner_path,
+      effective.count() == 0
+          ? std::string("no time limit")
+          : std::format("{}s window", effective.count() / 1000));
+  auto r = watch::RunWatch(wctx, stop, effective);
+  if (!r) return std::unexpected(r.error().message);
+  std::cerr << std::format("  watch ended — {} events\n", *r);
+  return {};
+}
+
 }  // namespace
 
 // Interactive-shell SIGINT semantics (bash-like), scoped RAII:
@@ -513,8 +654,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
 
   s.stats.start = std::chrono::steady_clock::now();
 
-  render::Renderer renderer(std::cout, s.caps,
-                            render::OutputFormat::Table, theme);
+  render::Renderer renderer(std::cout, s.caps, s.format, theme);
 
   // Best-effort history load; absence of a backing file is fine.
   // In locked mode keep history strictly in-memory so a sandboxed
@@ -1080,44 +1220,9 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
           }
         }
       } else if (parsed->spec->path == "watch") {
-        if (parsed->args.empty()) {
-          render::RenderError(
-              "watch", "usage: watch <command...>",
-              "example: watch metrics", renderer);
-        } else {
-          // Find the inner command's spec.
-          std::string inner_path;
-          for (std::size_t i = 0; i < parsed->args.size(); ++i) {
-            if (i > 0) inner_path += ' ';
-            inner_path += parsed->args[i];
-          }
-          auto it = s.tree.by_path.find(inner_path);
-          if (it == s.tree.by_path.end()) {
-            render::RenderError(
-                "watch",
-                std::format("no such command '{}'", inner_path),
-                "", renderer);
-          } else {
-            watch::WatchContext wctx;
-            wctx.tx = s.tx.get();
-            wctx.adapter = s.adapter.get();
-            wctx.spec = &it->second;
-            wctx.renderer = &renderer;
-            std::atomic<bool> stop{false};
-            std::cerr << std::format(
-                "watching `{}` — 10s window. Ctrl-C to abort "
-                "early.\n",
-                inner_path);
-            auto r = watch::RunWatch(
-                wctx, stop, std::chrono::milliseconds(10'000));
-            if (!r) {
-              render::RenderError("watch", r.error().message, "",
-                                  renderer);
-            } else {
-              std::cerr << std::format(
-                  "  watch ended — {} events\n", *r);
-            }
-          }
+        if (auto w = RunWatchCommand(s, parsed->args, renderer);
+            !w) {
+          render::RenderError("watch", w.error(), "", renderer);
         }
       } else if (parsed->spec->path == "macro record") {
         if (s.locked) {
@@ -1508,11 +1613,43 @@ auto RunOneshot(Shell &s, const std::vector<std::string> &tokens)
                     parsed->spec->path)));
   }
 
+  // Framework-local verbs (`watch`, `help`, `theme`, `alias`, …) are
+  // handled by the REPL loop, not by Dispatch — so a one-shot
+  // invocation used to fall through it, print nothing at all, and
+  // exit 0. `einheit-f watch show leases` over SSH is exactly how an
+  // operator away from the box would use this, so `watch` is made to
+  // work here, and everything else says plainly that it is a shell
+  // command instead of pretending to have run.
+  if (parsed->spec->wire_command.empty() && !s.pre_dispatch) {
+    render::Renderer renderer(
+        std::cout, s.caps, s.format,
+        s.theme.value_or(render::PickTheme(s.caps)));
+    if (parsed->spec->path == "watch") {
+      auto w = RunWatchCommand(s, parsed->args, renderer);
+      if (!w) {
+        return std::unexpected(
+            MakeError(ShellError::LoopFailed, w.error()));
+      }
+      return DispatchResult{.handled_locally = true};
+    }
+    if (parsed->spec->path != "exit" &&
+        parsed->spec->path != "quit") {
+      return std::unexpected(MakeError(
+          ShellError::LoopFailed,
+          std::format(
+              "`{}` is an interactive shell command; run the CLI "
+              "with no arguments and type it at the prompt",
+              parsed->spec->path)));
+    }
+  }
+
   auto result = Dispatch(s, *parsed);
   if (!result) return std::unexpected(result.error());
 
   if (result->response) {
-    render::Renderer renderer(std::cout, s.caps);
+    render::Renderer renderer(std::cout, s.caps, s.format,
+                              s.theme.value_or(
+                                  render::PickTheme(s.caps)));
     try {
       s.adapter->RenderResponse(*parsed->spec, *result->response,
                                 renderer);

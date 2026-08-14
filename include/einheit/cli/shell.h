@@ -51,6 +51,12 @@ struct Shell {
   /// Colour palette used by every renderer in the shell. If left
   /// default-constructed, RunShell picks one via PickTheme(caps).
   std::optional<render::Theme> theme;
+  /// How command output is serialised. Table for a human at a
+  /// terminal; JSON/YAML/set for a script or a colleague who asked
+  /// for the output over chat. Set from `--format` before RunShell /
+  /// RunOneshot; the renderers already honour it, there was simply no
+  /// way to ask.
+  render::OutputFormat format = render::OutputFormat::Table;
   /// Candidate-config session state.
   Session session;
   /// Resolved caller identity for this session.
