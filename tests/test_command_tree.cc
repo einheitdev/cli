@@ -210,4 +210,41 @@ TEST(CommandTree, VariadicStillRequiresItsRequiredArguments) {
   EXPECT_EQ(parsed.error().code, CommandTreeError::MissingArgument);
 }
 
+// A real verb with a noun nobody registered used to answer "no
+// matching command", which is the least useful thing to say to
+// somebody who has most of the command right. Listing what the verb
+// takes is the answer; suggesting the verb they already typed is not.
+TEST(CommandTree, AKnownVerbListsWhatItTakes) {
+  CommandTree tree;
+  CommandSpec a, b;
+  a.path = "set zone";
+  a.wire_command = "zone_set";
+  b.path = "set address";
+  b.wire_command = "iface_set_address";
+  ASSERT_TRUE(Register(tree, a).has_value());
+  ASSERT_TRUE(Register(tree, b).has_value());
+
+  auto parsed = Parse(tree, {"set", "frobnicate", "7"},
+                      RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(parsed.has_value());
+  const auto &msg = parsed.error().message;
+  EXPECT_NE(msg.find("set address"), std::string::npos) << msg;
+  EXPECT_NE(msg.find("set zone"), std::string::npos) << msg;
+}
+
+// A word that is not a verb has nothing to list under it, and must
+// not borrow another verb's nouns.
+TEST(CommandTree, AnUnknownVerbListsNothing) {
+  CommandTree tree;
+  CommandSpec a;
+  a.path = "show zones";
+  a.wire_command = "show_zones";
+  ASSERT_TRUE(Register(tree, a).has_value());
+  auto parsed =
+      Parse(tree, {"frobnicate", "zones"}, RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(parsed.has_value());
+  EXPECT_EQ(parsed.error().message.find("takes:"), std::string::npos)
+      << parsed.error().message;
+}
+
 }  // namespace einheit::cli
