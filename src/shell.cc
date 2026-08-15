@@ -943,7 +943,8 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     }
     if (result->exit_shell) break;
     if (result->handled_locally) {
-      if (parsed->spec->path == "help") {
+      if (parsed->spec->path == "help" ||
+          parsed->spec->path == "?") {
         if (parsed->args.empty()) {
           auto tbl = BuildHelpIndex(s.tree);
           render::RenderFormatted(tbl, renderer);

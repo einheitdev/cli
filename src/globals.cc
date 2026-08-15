@@ -63,7 +63,22 @@ auto RegisterCoreGlobals(CommandTree &tree)
       Make("macro list", "", "List saved macros"),
       Make("macro show", "", "Show the commands in a saved macro"),
       Make("macro delete", "", "Remove a saved macro"),
+      // Framework-local: describes the adapter's schema without
+      // contacting the daemon. Core rather than config: it is
+      // read-only introspection, and every product has a schema (the
+      // framework guarantees a non-null one) whether or not it can
+      // hold a candidate. It used to travel with the candidate verbs,
+      // so a product that opted out of `set`/`commit` also lost the
+      // one command that says what its own keys are.
+      Make("show schema", "",
+           "List every configurable path with type + help"),
       Make("help", "", "Show help for a command or topic"),
+      // `?` is what an operator types first, and the shell used to
+      // answer "no matching command" — the one answer that reads as
+      // "you are using this wrong" at the exact moment they are
+      // asking what the right way is.
+      Make("?", "", "Show help for a command or topic (same as "
+                    "`help`)"),
       Make("exit", "", "Exit the shell"),
       Make("quit", "", "Exit the shell"),
       Make("history", "", "Show the current user's command history"),
@@ -119,10 +134,6 @@ auto RegisterConfigGlobals(CommandTree &tree)
       WithArg(Make("show commit", "show_commit",
                    "Show a single commit by id"),
               "id", "Commit id from `show commits`"),
-      // Framework-local: describes the adapter's schema without
-      // contacting the daemon.
-      Make("show schema", "",
-           "List every configurable path with type + help"),
       Make("configure", "configure",
            "Enter configure mode and open a candidate session",
            RoleGate::AdminOnly),

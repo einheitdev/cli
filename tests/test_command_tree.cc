@@ -150,4 +150,64 @@ TEST(CommandTree, Completions) {
   EXPECT_EQ(c[0], "tunnels");
 }
 
+// Surplus tokens are operator error by default — `commit 5` must not
+// commit while dropping the 5. A command whose tail is a genuine
+// phrase says so, and then the phrase arrives intact.
+TEST(CommandTree, SurplusTokensAreRefusedByDefault) {
+  CommandTree tree;
+  CommandSpec c;
+  c.path = "commit";
+  c.wire_command = "commit";
+  ASSERT_TRUE(Register(tree, c).has_value());
+  auto parsed = Parse(tree, {"commit", "5"}, RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(parsed.has_value());
+  EXPECT_EQ(parsed.error().code, CommandTreeError::UnknownCommand);
+}
+
+TEST(CommandTree, VariadicCommandsKeepTheirTail) {
+  CommandTree tree;
+  CommandSpec c;
+  c.path = "set rule";
+  c.wire_command = "set_rule";
+  c.variadic = true;
+  ArgSpec zone;
+  zone.name = "zone";
+  zone.required = true;
+  ArgSpec action;
+  action.name = "action";
+  action.required = true;
+  c.args = {zone, action};
+  ASSERT_TRUE(Register(tree, c).has_value());
+
+  auto parsed = Parse(tree,
+                      {"set", "rule", "lan", "allow", "tcp", "443",
+                       "from", "10.0.0.0/8"},
+                      RoleGate::AnyAuthenticated);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  ASSERT_EQ(parsed->args.size(), 6u);
+  EXPECT_EQ(parsed->args[0], "lan");
+  EXPECT_EQ(parsed->args[5], "10.0.0.0/8");
+}
+
+// A variadic command still has required arguments.
+TEST(CommandTree, VariadicStillRequiresItsRequiredArguments) {
+  CommandTree tree;
+  CommandSpec c;
+  c.path = "set rule";
+  c.wire_command = "set_rule";
+  c.variadic = true;
+  ArgSpec zone;
+  zone.name = "zone";
+  zone.required = true;
+  ArgSpec action;
+  action.name = "action";
+  action.required = true;
+  c.args = {zone, action};
+  ASSERT_TRUE(Register(tree, c).has_value());
+  auto parsed =
+      Parse(tree, {"set", "rule", "lan"}, RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(parsed.has_value());
+  EXPECT_EQ(parsed.error().code, CommandTreeError::MissingArgument);
+}
+
 }  // namespace einheit::cli

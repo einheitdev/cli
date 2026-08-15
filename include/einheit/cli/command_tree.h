@@ -73,6 +73,15 @@ struct CommandSpec {
   std::string help;
   /// True iff this command needs a candidate-config session.
   bool requires_session = false;
+  /// True iff the last declared argument absorbs everything after it.
+  ///
+  /// Surplus tokens are normally operator error (see the arity check
+  /// in `Resolve`), and that stays the default: `commit 5` must not
+  /// silently commit while dropping the 5. A command whose tail is a
+  /// genuine phrase — `set rule lan allow tcp 443 from 10.0.0.0/8` —
+  /// says so here rather than declaring a row of optional arguments
+  /// that mean nothing individually.
+  bool variadic = false;
 };
 
 /// Registry of all commands known to this CLI invocation. Populated
