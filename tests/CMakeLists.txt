@@ -38,6 +38,7 @@ einheit_add_test(test_history)
 einheit_add_test(test_redact)
 einheit_add_test(test_history_explorer)
 einheit_add_test(test_commit_join)
+einheit_add_test(test_configure_reply)
 einheit_add_test(test_watch)
 einheit_add_test(test_net_parse)
 einheit_add_test(test_codec_resilience)
@@ -56,6 +57,7 @@ einheit_add_test(test_shell_escape)
 einheit_add_test(test_format_output)
 einheit_add_test(test_learning_daemon)
 einheit_add_test(test_theme)
+einheit_add_test(test_editor)
 einheit_add_test(test_config_tree)
 einheit_add_test(test_exerciser)
 einheit_add_test(test_lifecycle_fuzz)
@@ -126,4 +128,19 @@ if(Python3_FOUND AND TARGET einheit)
             ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_history.py
             $<TARGET_FILE:einheit>)
   set_tests_properties(PtyHistory PROPERTIES TIMEOUT 300)
+  # The edit lock's central claim is about what happens when a
+  # session's PROCESS goes away, and there is no way to put that
+  # without a real process to kill.
+  add_test(NAME PtyEditLock
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_edit_lock.py
+            $<TARGET_FILE:einheit>)
+  set_tests_properties(PtyEditLock PROPERTIES TIMEOUT 300)
+  # RUN_SERIAL, and not as a convenience. Both suites drive real
+  # terminals and decide when a command has finished by watching for
+  # the prompt within a timeout; under a loaded `ctest -j` they read
+  # too early and report failures that are the scheduler's, not the
+  # product's. A suite that fails when the machine is busy is a suite
+  # people learn to ignore.
+  set_tests_properties(PtyHistory PtyEditLock PROPERTIES RUN_SERIAL TRUE)
 endif()

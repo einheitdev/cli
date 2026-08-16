@@ -136,8 +136,32 @@ class Cli:
     os.write(self.fd, data.encode())
     return self.drain(timeout, **kw)
 
+  def flush(self):
+    """Discard anything already sitting in the terminal buffer.
+
+    A previous command's trailing prompt left unread is the reason a
+    `run` can return before its own command has said anything: the
+    until-prompt rule sees that stale prompt, stops, and hands back an
+    empty answer. Reading as "the command printed nothing" is the
+    worst possible way for that to present, because it is exactly what
+    a broken command looks like.
+    """
+    out = b""
+    while True:
+      r, _, _ = select.select([self.fd], [], [], 0)
+      if not r:
+        return out.decode("utf-8", "replace")
+      try:
+        chunk = os.read(self.fd, 65536)
+      except OSError:
+        return out.decode("utf-8", "replace")
+      if not chunk:
+        return out.decode("utf-8", "replace")
+      out += chunk
+
   def run(self, line, timeout=8.0):
     """Type one command line, press Enter, and wait for the prompt."""
+    self.flush()
     os.write(self.fd, (line + "\r").encode())
     return self.drain(timeout, until_prompt=True)
 

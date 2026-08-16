@@ -27,6 +27,7 @@
 #include "einheit/cli/confd/boot_report.h"
 #include "einheit/cli/confd/commit_reply.h"
 #include "einheit/cli/confd/config_file.h"
+#include "einheit/cli/confd/configure_reply.h"
 #include "einheit/cli/confd/edit_lock.h"
 #include "einheit/cli/confd/store.h"
 #include "einheit/cli/schema.h"
@@ -113,6 +114,13 @@ struct ActiveSession {
   Candidate candidate;
   std::string author;
   std::string acquired_at;
+  /// The operator's own process, when the client reported it. Held so
+  /// a re-write of the lock file (an editor starting, say) does not
+  /// silently drop the identity liveness is judged by.
+  ClientIdentity client;
+  /// Epoch ms of the last request this session sent. Reported as idle
+  /// time and never acted on — see docs/EDIT_LOCK.md finding 2.
+  std::int64_t last_seen_ms = 0;
 };
 
 struct Runtime::Impl {
@@ -226,6 +234,7 @@ auto CurrentLock(const Runtime::Impl &d) -> std::optional<EditLock> {
   lock.session_id = d.active->id;
   lock.pid = ::getpid();
   lock.acquired_at = d.active->acquired_at;
+  lock.client = d.active->client;
   return lock;
 }
 
@@ -263,6 +272,95 @@ auto RefreshFromStore(Runtime::Impl &d) -> void {
   d.cv.notify_all();  // the adopted window may need arming
 }
 
+// Prefix every stashed candidate carries, so `show configs` groups
+// them and an operator can tell a rescued session from a deliberate
+// `save`.
+constexpr const char *kStashPrefix = "stash-";
+
+// Reduce an arbitrary string to something ValidConfigName accepts.
+// Everything outside [A-Za-z0-9._-] becomes '-'.
+auto SanitizeNameComponent(const std::string &s) -> std::string {
+  std::string out;
+  for (const char c : s) {
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                    c == '-';
+    out += ok ? c : '-';
+  }
+  return out;
+}
+
+// Read the client identity the CLI put on its request. Absent fields
+// mean "not reported", which is what a client too old to send it — or
+// a product that embeds the Runtime and does not need to — looks like.
+auto ClientFromRequest(const protocol::Request &req) -> ClientIdentity {
+  ClientIdentity c;
+  const auto num = [&](const char *key) -> std::uint64_t {
+    auto it = req.flags.find(key);
+    if (it == req.flags.end()) return 0;
+    std::uint64_t v = 0;
+    for (const char ch : it->second) {
+      if (ch < '0' || ch > '9') return 0;
+      v = v * 10 + static_cast<std::uint64_t>(ch - '0');
+    }
+    return v;
+  };
+  c.pid = static_cast<std::int64_t>(num("client_pid"));
+  c.start_ticks = num("client_start");
+  if (auto it = req.flags.find("client_host"); it != req.flags.end()) {
+    c.host = it->second;
+  }
+  return c;
+}
+
+// Write a candidate out as a saved configuration so a displaced
+// operator can get it back.
+//
+// This is the whole answer to "force must not silently discard someone
+// else's edits" (docs/EDIT_LOCK.md finding 3). It goes through the
+// config-file surface confd already has rather than inventing a stash
+// format: the recovery verb (`load replace <name>`) already exists,
+// the name is already validated, the write is already atomic, and the
+// result already shows up in `show configs`.
+//
+// An empty candidate is NOT stashed — a name in `show configs` that
+// restores nothing is worse than no name at all.
+auto StashCandidate(Runtime::Impl &d, const protocol::Request &req,
+                    const std::string &holder, const Candidate &cand)
+    -> std::optional<std::string> {
+  if (cand.values.empty()) return std::nullopt;
+  const auto dir = ConfigDir(d);
+  if (dir.empty()) return std::nullopt;
+  // The timestamp keeps a second displacement of the same operator
+  // from overwriting the first — losing a stash to another takeover
+  // would be the very failure this exists to prevent. It is compacted
+  // to alphanumerics rather than sanitised in place, because this name
+  // is something an operator has to READ off a refusal message and
+  // TYPE into `load replace`: an RFC 3339 timestamp with its dashes
+  // and colons turned into more dashes is 25 characters of noise that
+  // wraps across the error box's border.
+  std::string stamp;
+  for (const char c : audit::NowTimestamp()) {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z')) {
+      stamp += c;
+    }
+  }
+  std::string name =
+      std::format("{}{}-{}", kStashPrefix,
+                  SanitizeNameComponent(holder.empty() ? "unknown" : holder),
+                  stamp);
+  if (name.size() > 64) name.resize(64);
+  if (!ValidConfigName(name)) return std::nullopt;
+  auto path = ConfigFilePath(dir, name);
+  if (!path) return std::nullopt;
+  if (auto w = WriteConfigFile(*path, cand.values); !w) {
+    d.Emit(req, "stash", false, w.error().message);
+    return std::nullopt;
+  }
+  return name;
+}
+
 auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
                      bool force) -> protocol::Response {
   const std::string label = force ? "configure force" : "configure";
@@ -271,17 +369,56 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
   protocol::Response r;
   r.id = req.id;
   std::optional<EditLock> displaced;
+  // Set when a forced takeover displaced work that had to be kept.
+  std::optional<std::string> stashed;
+  // Whether the displaced candidate was ours to look at in the first
+  // place. Distinguishes "they had typed nothing" from "we could not
+  // see what they typed", which are different things to tell someone.
+  bool had_local_candidate = false;
+  // Whether the displaced holder's process was already gone, which is
+  // a different event from taking a session off a colleague.
+  bool reclaimed = false;
   if (d.active) {
-    if (!force) {
+    had_local_candidate = true;
+    const auto held = CurrentLock(d);
+    const auto liveness = held ? EditLockHolderLiveness(*held)
+                               : HolderLiveness::kUnknown;
+    // A holder whose client is demonstrably gone is reclaimed rather
+    // than refused, exactly as a stale lock FILE is — and this check
+    // has to be here rather than only inside AcquireEditLock, because
+    // a daemon serving many clients answers from this in-memory
+    // session and never reaches the file's stale path at all. Without
+    // it the whole of finding 1 stays true one level up: an SSH drop
+    // wedges configure mode on a daemon-hosted confd forever.
+    const bool reclaimable = liveness == HolderLiveness::kGone;
+    if (!force && !reclaimable) {
       d.Emit(req, label, false, "session busy");
       return ErrorResponse(
           req, "session_busy",
-          std::format("configure mode is held by {} (session {})",
-                      d.active->author, d.active->id),
-          "`configure force` takes it over, discarding their "
-          "candidate");
+          std::format("configure mode is held by {} (session {}, {})",
+                      d.active->author, d.active->id,
+                      HolderLivenessWord(liveness)),
+          "`show status` says since when and whether their session is "
+          "still running; `configure force` takes it over and stashes "
+          "their candidate");
     }
-    displaced = CurrentLock(d);
+    // Stash either way. A reclaim is not a lesser event than a force
+    // as far as the displaced operator's work is concerned: their
+    // editor died, and the text they had typed into the candidate is
+    // exactly what they will come back looking for.
+    // (The cross-process case is answered by the loser instead — see
+    // LockLostResponse.)
+    stashed = StashCandidate(d, req, d.active->author, d.active->candidate);
+    displaced = held;
+    if (reclaimable && !force) {
+      reclaimed = true;
+      d.Emit(req, label, true,
+             std::format("reclaimed a session from {} whose client is "
+                         "gone (session {}); candidate stashed as {}",
+                         d.active->author, d.active->id,
+                         stashed.value_or("<nothing to stash>")));
+      d.active.reset();
+    }
   }
 
   ActiveSession s;
@@ -289,6 +426,8 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
                      ++g_session_counter);
   s.author = req.user;
   s.acquired_at = audit::NowTimestamp();
+  s.client = ClientFromRequest(req);
+  s.last_seen_ms = NowMs();
 
   if (!d.state_dir.empty()) {
     EditLock want;
@@ -296,6 +435,7 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
     want.session_id = s.id;
     want.pid = static_cast<std::int64_t>(::getpid());
     want.acquired_at = s.acquired_at;
+    want.client = s.client;
     auto got = AcquireEditLock(d.state_dir, want, force);
     if (!got) {
       const bool held = got.error().code == LockError::Held;
@@ -308,10 +448,15 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
     }
     if (got->stolen_from) {
       displaced = got->stolen_from;
-    } else if (got->reclaimed_from && !displaced) {
-      // A holder whose process died: reclaimed silently, but recorded,
-      // because "the box was wedged in configure mode" is exactly the
-      // kind of thing an operator later needs the audit log to explain.
+    } else if (got->reclaimed_from) {
+      // A holder whose process died. Reclaimed without force, but NOT
+      // silently: "the box was wedged in configure mode and somebody
+      // took it back" is exactly what an operator later needs the
+      // audit log — and the screen in front of them — to explain.
+      if (!displaced) {
+        displaced = got->reclaimed_from;
+        reclaimed = true;
+      }
       d.Emit(req, label, true,
              std::format("reclaimed a stale lock from {} (session {})",
                          got->reclaimed_from->holder,
@@ -321,14 +466,49 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
 
   s.candidate.values = d.running;  // seed from running
   d.active = std::move(s);
-  r.data = EncodeString(d.active->id);
+  ConfigureReply reply;
+  reply.session_id = d.active->id;
   if (displaced) {
+    reply.displaced_holder = displaced->holder;
+    reply.displaced_session = displaced->session_id;
+    reply.displaced_state = reclaimed ? "reclaimed — their process was "
+                                        "already gone"
+                                      : "taken over";
+    // Three different reasons a takeover can carry no stash, and they
+    // are not the same news. We saw an empty candidate; we could not
+    // see the candidate at all because it lives in another process's
+    // memory; or that process is gone and took it with it. Rendering
+    // all three as "<nothing to stash>" would tell an operator their
+    // colleague had typed nothing when in fact nobody looked.
+    if (stashed) {
+      reply.stash = *stashed;
+    } else if (had_local_candidate) {
+      reply.stash = "<nothing to stash>";
+    } else if (reclaimed) {
+      // The honest answer for an embedded product, and it is a real
+      // limit rather than an oversight: a Runtime that lives inside
+      // the operator's own CLI holds its candidate in that process's
+      // memory, so a killed process takes it with it. Nothing can
+      // stash what no longer exists, and claiming otherwise would be
+      // the worse failure. A daemon-hosted confd keeps the candidate
+      // and does stash it.
+      reply.stash =
+          "<gone with that process — an embedded candidate is not "
+          "durable>";
+    } else {
+      reply.stash =
+          "<not ours to save: that session's candidate lives in its "
+          "own process>";
+    }
     d.Emit(req, label, true,
-           std::format("took configure mode from {} (session {})",
-                       displaced->holder, displaced->session_id));
+           std::format("took configure mode from {} (session {}); "
+                       "candidate stashed as {}",
+                       displaced->holder, displaced->session_id,
+                       stashed.value_or("<nothing to stash>")));
   } else {
     d.Emit(req, label, true, "ok");
   }
+  r.data = EncodeString(FormatConfigureReply(reply));
   return r;
 }
 
@@ -465,9 +645,20 @@ auto TimerLoop(Runtime::Impl &d) -> void {
 
 // Refusal shared by commit and commit-confirmed: our session lost the
 // edit lock to a `configure force` while we were editing.
+//
+// This is the CROSS-PROCESS half of "force never discards"
+// (docs/EDIT_LOCK.md finding 3). When the Runtime that was displaced
+// lives in another process — the embedded deployment, one Runtime per
+// logged-in operator — the thief could not stash this candidate
+// because it could not see it. So the loser stashes its own, at the
+// moment it finds out, and the refusal names the file rather than only
+// naming the thief.
 auto LockLostResponse(Runtime::Impl &d, const protocol::Request &req,
                       const std::string &label) -> protocol::Response {
-  d.Emit(req, label, false, "lock lost");
+  std::optional<std::string> stashed;
+  if (d.active) {
+    stashed = StashCandidate(d, req, d.active->author, d.active->candidate);
+  }
   std::string hint =
       "your candidate is still here; `configure force` takes the lock "
       "back";
@@ -476,6 +667,15 @@ auto LockLostResponse(Runtime::Impl &d, const protocol::Request &req,
                        "takes it back",
                        held->holder, held->session_id);
   }
+  if (stashed) {
+    hint += std::format(" — your work is saved as {}, restore it with "
+                        "`load replace {}`",
+                        *stashed, *stashed);
+  }
+  d.Emit(req, label, false,
+         stashed ? std::format("lock lost; candidate stashed as {}",
+                               *stashed)
+                 : std::string("lock lost"));
   return ErrorResponse(
       req, "lock_lost",
       "configure mode was taken over — nothing was committed",
@@ -1103,10 +1303,116 @@ auto HandleShowStatus(Runtime::Impl &d, const protocol::Request &req)
     if (lock->pid > 0) {
       txt += std::format("lock_pid={}\n", lock->pid);
     }
+    // Three-valued on purpose: "cannot tell" is what a remote client
+    // or a lock with no identity really is, and folding it into
+    // "alive" is what left an operator unable to see whether the
+    // holder was typing or had gone home (docs/EDIT_LOCK.md finding 2).
+    const auto liveness = EditLockHolderLiveness(*lock);
+    txt += std::format("lock_holder_state={}\n",
+                       HolderLivenessWord(liveness));
+    if (lock->client.pid > 0) {
+      txt += std::format("lock_client_pid={}\n", lock->client.pid);
+    }
+    if (!lock->client.host.empty()) {
+      txt += std::format("lock_client_host={}\n", lock->client.host);
+    }
+    if (!lock->editor.empty()) {
+      // The reason a lock can be silent for twenty minutes and be
+      // perfectly healthy.
+      txt += std::format("lock_editor={}\n", lock->editor);
+    }
+    // Idle time is only knowable for a session THIS runtime is
+    // serving; another process's traffic is invisible from here, and
+    // reporting 0 for it would be a measurement nobody made.
+    if (d.active && d.active->id == lock->session_id &&
+        d.active->last_seen_ms > 0) {
+      const auto idle = (NowMs() - d.active->last_seen_ms) / 1000;
+      txt += std::format("lock_idle_s={}\n", idle < 0 ? 0 : idle);
+    } else {
+      txt += "lock_idle_s=<not this session's to measure>\n";
+    }
   } else {
     txt += "lock_holder=<none>\n";
   }
   r.data = EncodeString(txt);
+  return r;
+}
+
+// `clear lock` — release configure mode WITHOUT taking it.
+//
+// `configure force` is the wrong verb for the common case, which is an
+// operator who wants the wedged box back but does not want to start
+// editing right now, and — importantly — is very often the same person
+// whose dead session holds it. It stashes for exactly the same reason
+// force does: the operator forcing the lock must never be asked to
+// destroy their own work to get back in.
+auto HandleClearLock(Runtime::Impl &d, const protocol::Request &req)
+    -> protocol::Response {
+  const std::string label = "clear lock";
+  auto held = CurrentLock(d);
+  if (!held) {
+    d.Emit(req, label, true, "already free");
+    protocol::Response r;
+    r.id = req.id;
+    r.data = EncodeString("cleared=no\nreason=configure mode is free\n");
+    return r;
+  }
+  const auto liveness = EditLockHolderLiveness(*held);
+  const bool ours = d.active && d.active->id == held->session_id;
+  // Releasing a lock whose holder is demonstrably still running is a
+  // decision, not a repair, so it needs the word said out loud.
+  const bool forced = !req.args.empty() && req.args[0] == "force";
+  if (liveness == HolderLiveness::kAlive && !ours && !forced) {
+    d.Emit(req, label, false, "holder alive");
+    return ErrorResponse(
+        req, "holder_alive",
+        std::format("{} still has a running session (session {})",
+                    held->holder, held->session_id),
+        "`clear lock force` releases it anyway; their candidate is "
+        "stashed either way");
+  }
+  std::optional<std::string> stashed;
+  if (ours) {
+    stashed = StashCandidate(d, req, d.active->author, d.active->candidate);
+    d.active.reset();
+  }
+  // Naming the session we read is what makes this safe against a race:
+  // ReleaseEditLock only removes a lock that still has that id, so a
+  // holder who let go and a new one who took it between our read and
+  // our write does not get evicted by mistake.
+  if (!d.state_dir.empty()) {
+    ReleaseEditLock(d.state_dir, held->session_id);
+  }
+  d.Emit(req, label, true,
+         std::format("released {} (session {}, {}){}", held->holder,
+                     held->session_id, HolderLivenessWord(liveness),
+                     stashed ? std::format("; stashed as {}", *stashed)
+                             : std::string()));
+  protocol::Response r;
+  r.id = req.id;
+  std::string body = std::format(
+      "cleared=yes\nprevious_holder={}\nprevious_session={}\n"
+      "holder_state={}\n",
+      held->holder.empty() ? "<unknown>" : held->holder, held->session_id,
+      HolderLivenessWord(liveness));
+  if (stashed) {
+    body += std::format("stashed={}\nrestore=load replace {}\n", *stashed,
+                        *stashed);
+  } else if (ours) {
+    body += "stashed=<nothing to stash>\n";
+  } else if (liveness == HolderLiveness::kGone) {
+    // Nothing can stash what no longer exists. An embedded Runtime
+    // holds its candidate in the operator's own process, so a process
+    // that is gone took the candidate with it — saying otherwise
+    // would be the worse failure.
+    body += "stashed=<gone with that process — an embedded candidate "
+            "is not durable>\n";
+  } else {
+    // The candidate of a session in another process is not ours to
+    // save; that process stashes it when it discovers it lost.
+    body += "stashed=<held by another process; it stashes its own>\n";
+  }
+  r.data = EncodeString(body);
   return r;
 }
 
@@ -1356,6 +1662,15 @@ auto Runtime::HandleRequest(const protocol::Request &req)
   std::lock_guard<std::mutex> lk(impl_->mu);
   auto &d = *impl_;
 
+  // Anything the holder sends is a sign of life. Recorded here rather
+  // than in each handler so a verb added later cannot forget, and read
+  // back only as the reported idle time — never as grounds to expire a
+  // session (docs/EDIT_LOCK.md finding 2).
+  if (d.active && req.session_id.value_or("") == d.active->id) {
+    d.active->last_seen_ms = NowMs();
+  }
+
+  if (req.command == "clear_lock") return HandleClearLock(d, req);
   if (req.command == "configure") {
     return HandleConfigure(d, req, /*force=*/false);
   }

@@ -13,6 +13,7 @@ set(_cli_core_sources
   src/confd/store.cc
   src/confd/durable_write.cc
   src/confd/commit_reply.cc
+  src/confd/configure_reply.cc
   src/confd/boot_report.cc
   src/confd/edit_lock.cc
   src/confd/config_file.cc
@@ -32,6 +33,7 @@ set(_cli_core_sources
   src/history_explorer.cc
   src/redact.cc
   src/aliases.cc
+  src/editor.cc
   src/line_reader.cc
   src/locked_sandbox.cc
   src/signals.cc

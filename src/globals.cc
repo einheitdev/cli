@@ -163,12 +163,24 @@ auto RegisterConfigGlobals(CommandTree &tree)
            "Enter configure mode and open a candidate session",
            RoleGate::AdminOnly),
       // Edit-lock escape hatch. Distinct wire verb so `force` survives
-      // path-token stripping, and admin-only because it discards
-      // another operator's candidate.
+      // path-token stripping, and admin-only because it ends another
+      // operator's session.
       Make("configure force", "configure_force",
-           "Take configure mode from another session, discarding its "
-           "candidate",
+           "Take configure mode from another session; their candidate "
+           "is stashed, never discarded",
            RoleGate::AdminOnly),
+      // Free configure mode WITHOUT taking it. `configure force` is
+      // the wrong verb for the common case, which is an operator whose
+      // SSH connection dropped wanting the box back — and who is very
+      // often the same person whose dead session holds the lock. Their
+      // candidate is stashed either way, so getting back in never
+      // costs them their own work.
+      WithArg(Make("clear lock", "clear_lock",
+                   "Release configure mode without taking it; a holder "
+                   "that is still running needs `force`",
+                   RoleGate::AdminOnly),
+              "force", "Release even a holder that is still running",
+              /*required=*/false),
       MakesCommit(Make("commit", "commit",
                        "Apply the candidate configuration",
                        RoleGate::AdminOnly, true)),
