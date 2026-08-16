@@ -25,6 +25,7 @@
 
 #include "einheit/cli/audit.h"
 #include "einheit/cli/confd/boot_report.h"
+#include "einheit/cli/confd/commit_reply.h"
 #include "einheit/cli/confd/config_file.h"
 #include "einheit/cli/confd/edit_lock.h"
 #include "einheit/cli/confd/store.h"
@@ -513,7 +514,7 @@ auto HandleCommit(Runtime::Impl &d, const protocol::Request &req)
   d.Emit(req, "commit", true, superseded ? "ok (confirmed pending)" : "ok");
   protocol::Response r;
   r.id = req.id;
-  std::string body = std::format("commit_id={}", *applied);
+  std::string body = FormatCommitId(*applied);
   for (const auto &w : warnings) {
     body += std::format("\n!warning={}", w);
   }
@@ -565,7 +566,7 @@ auto HandleCommitConfirmed(Runtime::Impl &d, const protocol::Request &req)
   r.id = req.id;
   const auto secs = (d.pending.deadline_epoch_ms - NowMs()) / 1000;
   r.data = EncodeString(
-      std::format("commit_id={} confirm_within_s={}", *applied, secs));
+      std::format("{} confirm_within_s={}", FormatCommitId(*applied), secs));
   return r;
 }
 
@@ -582,7 +583,8 @@ auto HandleConfirm(Runtime::Impl &d, const protocol::Request &req)
   d.Emit(req, "confirm", true, std::format("confirmed commit {}", confirmed));
   protocol::Response r;
   r.id = req.id;
-  r.data = EncodeString(std::format("confirmed commit_id={}", confirmed));
+  r.data = EncodeString(
+      std::format("confirmed {}", FormatCommitId(confirmed)));
   return r;
 }
 
@@ -599,7 +601,7 @@ auto RollbackTo(Runtime::Impl &d, const protocol::Request &req,
   d.Emit(req, label, true, "ok");
   protocol::Response r;
   r.id = req.id;
-  r.data = EncodeString(std::format("commit_id={}", *applied));
+  r.data = EncodeString(FormatCommitId(*applied));
   return r;
 }
 
@@ -917,7 +919,7 @@ auto HandleRollbackRescue(Runtime::Impl &d, const protocol::Request &req)
                                        *applied));
   protocol::Response r;
   r.id = req.id;
-  r.data = EncodeString(std::format("commit_id={}", *applied));
+  r.data = EncodeString(FormatCommitId(*applied));
   return r;
 }
 
@@ -1015,8 +1017,8 @@ auto HandleShowCommits(Runtime::Impl &d, const protocol::Request &req)
   r.id = req.id;
   std::string body;
   for (const auto &c : d.history) {
-    body +=
-        std::format("commit_id={} by={} at={}\n", c.id, c.author, c.timestamp);
+    body += FormatCommitLine(CommitLine{c.id, c.author, c.timestamp});
+    body += '\n';
   }
   r.data = EncodeString(body);
   return r;
@@ -1048,7 +1050,7 @@ auto HandleShowCommit(Runtime::Impl &d, const protocol::Request &req)
   // -removed. Adapters colour these markers.
   Config prev_values;
   if (prev) prev_values = prev->candidate.values;
-  std::string body = std::format("commit_id={}\n", *id);
+  std::string body = FormatCommitId(*id) + "\n";
   for (const auto &[k, v] : cur->candidate.values) {
     auto it = prev_values.find(k);
     if (it == prev_values.end()) {

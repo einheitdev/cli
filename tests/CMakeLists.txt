@@ -34,6 +34,10 @@ einheit_add_test(test_sparkline)
 einheit_add_test(test_oneshot)
 einheit_add_test(test_fuzzy)
 einheit_add_test(test_history_aliases)
+einheit_add_test(test_history)
+einheit_add_test(test_redact)
+einheit_add_test(test_history_explorer)
+einheit_add_test(test_commit_join)
 einheit_add_test(test_watch)
 einheit_add_test(test_net_parse)
 einheit_add_test(test_codec_resilience)
@@ -109,3 +113,17 @@ target_include_directories(test_remote_transport
 target_link_libraries(test_remote_transport
   PRIVATE einheit_cli GTest::gtest GTest::gtest_main)
 gtest_discover_tests(test_remote_transport)
+
+# PTY suite. Drives the real `einheit` binary on a pseudo-terminal —
+# the only way to reach Ctrl-R, the arrow keys, the completion menu
+# and the full-screen explorer. Registered here so a change that
+# breaks the terminal surface fails `ctest` rather than waiting for
+# someone to walk a box.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND AND TARGET einheit)
+  add_test(NAME PtyHistory
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_history.py
+            $<TARGET_FILE:einheit>)
+  set_tests_properties(PtyHistory PROPERTIES TIMEOUT 300)
+endif()

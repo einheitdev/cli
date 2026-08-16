@@ -48,6 +48,8 @@ GoogleTest.
   - `render/terminal_caps.h`, `render/table.h` — semantic cells
   - `schema.h`, `command_tree.h`, `adapter.h` — schema / dispatch
   - `shell.h`, `history.h`, `aliases.h`, `auth.h`, `audit.h`
+  - `history.h` — the per-user journal: durable append, the commit join, redaction at capture. `redact.h` decides what is secret; `history_explorer.h` is the full-screen browser over it (pure model + a thin FTXUI drawing).
+  - `confd/commit_reply.h` — the ONE place that knows how a commit id travels on the wire, writer and reader together
   - `error.h` — `Error<E>` template paired with `std::expected`
 - `src/` — implementations mirror headers
 - `adapters/example/` — copy/paste template for product adapters
@@ -82,6 +84,8 @@ GoogleTest.
   fake-daemon fixture tests for end-to-end CLI/daemon flows.
 - Use `--color=never --width=80 --ascii` for deterministic golden
   files.
+- **Terminal behaviour needs a terminal.** `tests/pty/ptycli.py` runs a real binary on a pseudo-terminal; `tests/pty/suite_history.py` covers Ctrl-R, the prefix-filtered arrows, the completion menu and the full-screen explorer, and runs under `ctest` as `PtyHistory`. Products point the same driver at their own binary (see `f/tests/pty/suite_shell.py`). Anything a unit test can reach it should reach; everything else went untested until this existed.
+- `tests/pty/vacuity_history.py` is the mutation sweep for that surface: it plants each defect the design argues against, rebuilds, and requires the named test to go RED. Three-valued (discriminating / vacuous / unrunnable).
 
 ## Build anti-patterns
 

@@ -8,3 +8,4 @@ compile_commands.json
 *.o
 *.a
 *.so
+__pycache__/

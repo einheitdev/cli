@@ -26,6 +26,7 @@
 #include <ranges>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,9 +34,12 @@
 #include "einheit/cli/aliases.h"
 #include "einheit/cli/audit.h"
 #include "einheit/cli/auth.h"
+#include "einheit/cli/confd/commit_reply.h"
 #include "einheit/cli/engine.h"
 #include "einheit/cli/history.h"
+#include "einheit/cli/history_explorer.h"
 #include "einheit/cli/line_reader.h"
+#include "einheit/cli/redact.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/banner.h"
 #include "einheit/cli/render/confirm.h"
@@ -59,6 +63,341 @@ auto Tokenize(const std::string &line) -> std::vector<std::string> {
 auto MakeError(ShellError code, std::string message)
     -> Error<ShellError> {
   return Error<ShellError>{code, std::move(message)};
+}
+
+// Identifies one interactive shell process in the history journal, so
+// two windows open at the same console stay tellable apart after the
+// fact. pid alone recycles across a reboot; the start time does not.
+auto NewSessionId() -> std::string {
+  const auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                       std::chrono::system_clock::now()
+                           .time_since_epoch())
+                       .count();
+  return std::format("{}@{}", static_cast<long>(::getpid()), now);
+}
+
+// Send one synthesised wire command and hand back the reply. Used by
+// the history explorer, which needs `show commits` / `show commit` /
+// `rollback to` without those verbs having been typed.
+auto WireCall(Shell &s, std::string path, std::string wire,
+              RoleGate role, std::vector<std::string> args)
+    -> std::optional<protocol::Response> {
+  CommandSpec spec;
+  spec.path = std::move(path);
+  spec.wire_command = std::move(wire);
+  spec.role = role;
+  ParsedCommand pc;
+  pc.spec = &spec;
+  pc.args = std::move(args);
+  auto r = Dispatch(s, pc);
+  if (!r || !r->response) return std::nullopt;
+  return r->response;
+}
+
+auto ResponseBody(const protocol::Response &r) -> std::string {
+  return std::string(r.data.begin(), r.data.end());
+}
+
+// Lifecycle verbs a replay must never re-run. Replaying a `commit`
+// would apply a candidate the operator has not looked at yet, which
+// is the one thing "replay into a FRESH CANDIDATE" exists to prevent;
+// replaying `exit` would close the shell in the middle of the replay.
+auto IsLifecycleVerb(const std::string &wire) -> bool {
+  return wire == "commit" || wire == "commit_confirmed" ||
+         wire == "confirm" || wire == "configure" ||
+         wire == "configure_force" || wire == "rollback" ||
+         wire == "rollback_to" || wire == "rollback_previous" ||
+         wire == "rollback_rescue";
+}
+
+// Replay recorded command lines into a fresh candidate. Opens
+// `configure`, sends each line, and LEAVES THE CANDIDATE OPEN: the
+// point of a replay is that the operator reads `show diff` and
+// decides, not that a macro commits on their behalf.
+auto ReplayIntoCandidate(Shell &s,
+                         const std::vector<std::string> &lines)
+    -> std::string {
+  if (s.session.in_configure) {
+    return "replay refused: a candidate session is already open — "
+           "commit it or `rollback candidate` first, so the replayed "
+           "commands land somewhere you can read whole";
+  }
+  auto opened = WireCall(s, "configure", "configure",
+                         RoleGate::AdminOnly, {});
+  if (!opened || opened->status == protocol::ResponseStatus::Error) {
+    return std::format(
+        "replay refused: could not open a candidate ({})",
+        opened && opened->error ? opened->error->message
+                                : std::string("no answer"));
+  }
+  std::size_t sent = 0;
+  for (const auto &l : lines) {
+    auto tokens = Tokenize(l);
+    if (tokens.empty()) continue;
+    auto parsed = Parse(s.tree, tokens, s.caller.role);
+    if (!parsed) {
+      return std::format(
+          "replay stopped at `{}`: {} — {} line(s) are in the "
+          "candidate; `show diff` then commit or rollback",
+          l, parsed.error().message, sent);
+    }
+    if (IsLifecycleVerb(parsed->spec->wire_command)) {
+      return std::format(
+          "replay stopped at `{}`: a replay may not re-run a commit "
+          "or rollback — {} line(s) are in the candidate; `show diff` "
+          "then commit or rollback",
+          l, sent);
+    }
+    auto r = Dispatch(s, *parsed);
+    if (!r || (r->response && r->response->status ==
+                                  protocol::ResponseStatus::Error)) {
+      const std::string why =
+          !r ? r.error().message
+             : (r->response->error ? r->response->error->message
+                                   : std::string("refused"));
+      return std::format(
+          "replay stopped at `{}`: {} — {} line(s) are in the "
+          "candidate; `show diff` then commit or rollback",
+          l, why, sent);
+    }
+    sent += 1;
+  }
+  return std::format(
+      "replayed {} line(s) into a fresh candidate — `show diff` to "
+      "read it, then commit or `rollback candidate`",
+      sent);
+}
+
+// -- `history`, `history explore`, `history replay` ------------------
+//
+// Lifted out of the REPL loop rather than left inline: RunShell is
+// already far past the size a reviewer can hold, and a decision taken
+// inside it is a decision no test can call.
+
+/// Render the journal as the table an operator reads. Every column is
+/// a fact the journal recorded; nothing here is inferred from
+/// position.
+auto ShowHistoryTable(const History &history,
+                      const ParsedCommand &parsed,
+                      render::Renderer &renderer) -> void {
+  // The table an operator reads. Every column is a fact the
+  // journal recorded; nothing here is inferred from position.
+  std::size_t take = history.entries.size();
+  if (!parsed.args.empty()) {
+    try {
+      take = std::min<std::size_t>(
+          std::stoul(parsed.args[0]), history.entries.size());
+    } catch (...) {
+      render::RenderError(
+          "history", "usage: history [<count>]", "", renderer);
+      return;
+    }
+  }
+  render::Table t;
+  render::AddColumn(t, "id", render::Align::Right,
+                    render::Priority::High);
+  render::AddColumn(t, "when", render::Align::Left,
+                    render::Priority::Medium);
+  render::AddColumn(t, "mode", render::Align::Left,
+                    render::Priority::Medium);
+  render::AddColumn(t, "commit", render::Align::Left,
+                    render::Priority::High);
+  render::AddColumn(t, "command", render::Align::Left,
+                    render::Priority::High);
+  const auto first = history.entries.size() - take;
+  for (std::size_t i = first; i < history.entries.size(); ++i) {
+    const auto &e = history.entries[i];
+    std::string commit = "-";
+    render::Semantic commit_sem = render::Semantic::Dim;
+    if (e.commit_id) {
+      commit = std::format("#{}", *e.commit_id);
+      commit_sem = render::Semantic::Emphasis;
+    } else if (e.join == CommitJoin::NoCommitProduced) {
+      commit = "no commit";
+    } else if (e.join == CommitJoin::DaemonGaveNone) {
+      commit = "id not given";
+    }
+    render::AddRow(
+        t, {
+               render::Cell{std::to_string(e.seq),
+                            render::Semantic::Dim},
+               render::Cell{e.timestamp, render::Semantic::Dim},
+               render::Cell{ModeWord(e.mode),
+                            e.mode == HistoryMode::Configure
+                                ? render::Semantic::Emphasis
+                                : render::Semantic::Info},
+               render::Cell{commit, commit_sem},
+               render::Cell{e.command,
+                            e.redacted
+                                ? render::Semantic::Warn
+                                : render::Semantic::Info},
+           });
+  }
+  if (history.entries.empty()) {
+    std::cout << "  (no history yet)\n";
+  } else {
+    render::RenderFormatted(t, renderer);
+  }
+  if (history.memory_only) {
+    std::cout << "  history is in memory only for this "
+                 "session — nothing is being written\n";
+  }
+}
+
+/// Open the full-screen browser against this product's commit
+/// surface.
+auto OpenHistoryExplorer(Shell &s, const History &history,
+                         render::Renderer &renderer) -> void {
+  // A full-screen browser needs cursor addressing. `dumb` and
+  // an unset TERM have none, and drawing anyway paints escape
+  // sequences into the operator's scrollback — which is how a
+  // serial console session gets ruined by a read-only command.
+  // NO_COLOR is deliberately NOT a reason to refuse: the
+  // browser draws fine without colour.
+  const char *term = std::getenv("TERM");
+  const bool addressable =
+      term != nullptr && *term != '\0' &&
+      std::string_view(term) != "dumb";
+  if (!s.caps.is_tty || !addressable) {
+    render::RenderError(
+        "history",
+        "the explorer needs a terminal",
+        "pipe-friendly alternatives: `history`, "
+        "`show commits`, `show commit <id>`",
+        renderer);
+    return;
+  }
+  // Which verbs this product answers with is the ADAPTER's to
+  // say. `f` renames all three and has no per-commit diff at
+  // all; sending the framework's spelling there would put a
+  // daemon's "unknown command" on screen where a diff belongs.
+  const auto surface = s.adapter->GetCommitSurface();
+  explorer::ExplorerModel model;
+  model.entries = history.entries;
+  // The commit ORDER is asked of the process that owns it.
+  // Nothing here derives it from the history file's own order,
+  // which is the order of COMMANDS and not of commits — an
+  // operator with two sessions open interleaves the first and
+  // not the second.
+  if (surface.list_wire.empty()) {
+    model.commits_unavailable = true;
+  } else if (auto r = WireCall(s, surface.list_path,
+                               surface.list_wire,
+                               RoleGate::AnyAuthenticated, {});
+             r && r->status == protocol::ResponseStatus::Ok) {
+    const auto body = ResponseBody(*r);
+    if (surface.parse_list) {
+      model.commits = surface.parse_list(body);
+    } else {
+      for (const auto &c : confd::ParseCommitList(body)) {
+        model.commits.push_back(explorer::CommitSummary{
+            c.id, c.author, c.timestamp});
+      }
+    }
+  } else {
+    model.commits_unavailable = true;
+  }
+  explorer::Backend backend;
+  backend.diff = [&s, surface](std::uint64_t id) -> std::string {
+    if (surface.diff_wire.empty()) {
+      return "this product exposes no per-commit diff verb — "
+             "the commit is recorded and its contents are not "
+             "something the daemon can be asked for";
+    }
+    auto r = WireCall(s, surface.diff_path, surface.diff_wire,
+                      RoleGate::AnyAuthenticated,
+                      {std::to_string(id)});
+    if (!r) return "the daemon did not answer";
+    if (r->status == protocol::ResponseStatus::Error) {
+      return r->error ? r->error->message
+                      : std::string("the daemon refused");
+    }
+    return ResponseBody(*r);
+  };
+  backend.rollback_to =
+      [&s, surface](std::uint64_t id) -> std::string {
+    if (surface.rollback_wire.empty()) {
+      return "rollback refused: this product exposes no verb "
+             "for re-applying a recorded revision";
+    }
+    auto r = WireCall(s, surface.rollback_path,
+                      surface.rollback_wire, RoleGate::AdminOnly,
+                      {std::to_string(id)});
+    if (!r) return "rollback: the daemon did not answer";
+    if (r->status == protocol::ResponseStatus::Error) {
+      return std::format("rollback refused: {}",
+                         r->error ? r->error->message
+                                  : std::string("unknown"));
+    }
+    return std::format("rolled back to commit #{}", id);
+  };
+  backend.replay =
+      [&s](const std::vector<std::string> &lines) -> std::string {
+    return ReplayIntoCandidate(s, lines);
+  };
+  explorer::RunExplorer(model, backend);
+  if (!model.status.empty()) {
+    std::cout << "  " << model.status << '\n';
+  }
+}
+
+/// Re-send a run of recorded lines into a fresh candidate. The
+/// scriptable half of the browser's `R`, sharing its code path so a
+/// replay tested here is the replay the browser runs.
+auto ReplayHistoryRange(Shell &s, const History &history,
+                        const ParsedCommand &parsed,
+                        render::Renderer &renderer) -> void {
+  // The scriptable half of the explorer's `R`. Same code path,
+  // so a replay tested here is the replay the browser runs.
+  if (parsed.args.empty()) {
+    render::RenderError(
+        "history", "usage: history replay <from-id> [<to-id>]",
+        "ids are the `id` column of `history`", renderer);
+    return;
+  }
+  std::uint64_t from = 0;
+  std::uint64_t to = 0;
+  try {
+    from = std::stoull(parsed.args[0]);
+    to = parsed.args.size() > 1 ? std::stoull(parsed.args[1])
+                                 : from;
+  } catch (...) {
+    render::RenderError("history", "ids must be numbers", "",
+                        renderer);
+    return;
+  }
+  if (to < from) std::swap(from, to);
+  std::vector<std::string> lines;
+  std::size_t skipped = 0;
+  for (const auto &e : history.entries) {
+    if (e.seq < from || e.seq > to) continue;
+    if (e.redacted) {
+      skipped += 1;
+      continue;
+    }
+    lines.push_back(e.command);
+  }
+  if (lines.empty()) {
+    render::RenderError(
+        "history",
+        skipped > 0
+            ? std::format("all {} entries in {}..{} hold a "
+                          "redacted argument",
+                          skipped, from, to)
+            : std::format("no entries in {}..{}", from, to),
+        skipped > 0 ? "the marker is not the value — retype "
+                      "those commands"
+                    : "",
+        renderer);
+    return;
+  }
+  std::cout << "  " << ReplayIntoCandidate(s, lines) << '\n';
+  if (skipped > 0) {
+    std::cout << std::format(
+        "  {} line(s) skipped: a redacted argument cannot be "
+        "replayed\n",
+        skipped);
+  }
 }
 
 // Borrow the shell's transport, session, and identity into an engine
@@ -661,8 +1000,40 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
   // shell can't write under /var/lib/einheit/users/...
   History history;
   if (!s.locked) {
-    if (auto h = Load(s.caller.user); h) history = *h;
+    // EINHEIT_HISTORY_DIR relocates the per-user journal. It exists
+    // so a test harness (and a product staging an image) can drive a
+    // real shell without writing under /var/lib/einheit — and it is
+    // ignored in locked mode, where the whole point is that the
+    // sandbox picks the paths, not the environment it was handed.
+    const char *base = std::getenv("EINHEIT_HISTORY_DIR");
+    auto h = base != nullptr ? Load(s.caller.user, base)
+                             : Load(s.caller.user);
+    if (h) {
+      history = *h;
+    } else {
+      std::cerr << std::format("history: {}\n", h.error().message);
+    }
+  } else {
+    history.memory_only = true;
   }
+  const std::string history_session = NewSessionId();
+  // Say it once, at startup, rather than silently: a torn tail means
+  // the box lost power mid-command and the operator's last line is
+  // not in the file. Finding that out later, from a gap, is worse.
+  if (history.truncated_tail || history.malformed_records > 0) {
+    std::cerr << std::format(
+        "history: {} unreadable record(s){} in {}\n",
+        history.malformed_records,
+        history.truncated_tail
+            ? ", and the file ends mid-record (the box lost power "
+              "while a command was being recorded)"
+            : "",
+        history.path);
+  }
+  // A history file the line editor cannot search is a file the
+  // operator can only `cat`. Seed replxx so Ctrl-R and the arrows
+  // reach previous sessions.
+  bool history_write_warned = false;
 
   // Macro recording state (separate from --record). Per-user
   // macro files live under ~/.einheit/macros/<name>.einheit.
@@ -729,6 +1100,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
       s.caps.force_plain ||
       s.caps.colors == render::ColorDepth::None;
   auto reader = NewLineReader(reader_no_color);
+  reader->SeedHistory(CommandLines(history));
   reader->SetCompletion(
       [&](const std::vector<std::string> &preceding,
           const std::string &partial) -> std::vector<std::string> {
@@ -790,38 +1162,56 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     // Comment lines let recorded session files carry annotations.
     if (!raw->empty() && (*raw)[0] == '#') continue;
 
-    // History expansion: `!!` reruns the last entry, `!N` reruns
-    // entry N (1-indexed), `!prefix` reruns the most recent entry
-    // starting with `prefix`. Failure falls back to the literal
-    // input. Implemented against our own History since replxx
-    // doesn't expose bash-style expansion.
+    // History expansion: `!!` reruns the last entry, `!N` reruns the
+    // entry with SEQUENCE number N — the number `history` prints, not
+    // a position in this session's window, so the same `!N` means the
+    // same command tomorrow — and `!prefix` reruns the most recent
+    // entry starting with `prefix`. Failure falls back to the literal
+    // input. Implemented against our own History since replxx doesn't
+    // expose bash-style expansion.
+    //
+    // An entry holding a redaction marker is NOT expandable: `!42`
+    // onto `set admin.password <redacted>` would send the marker as
+    // the password. Refused with a sentence rather than run.
     std::string expanded = *raw;
     if (expanded.size() >= 2 && expanded[0] == '!' &&
         !history.entries.empty()) {
       const auto rest = expanded.substr(1);
-      std::optional<std::string> hit;
+      const HistoryEntry *hit = nullptr;
       if (rest == "!") {
-        hit = history.entries.back();
+        hit = &history.entries.back();
       } else if (rest.find_first_not_of("0123456789") ==
                  std::string::npos) {
         try {
-          const auto n = std::stoul(rest);
-          if (n >= 1 && n <= history.entries.size()) {
-            hit = history.entries[n - 1];
+          const auto n = std::stoull(rest);
+          for (const auto &e : history.entries) {
+            if (e.seq == n) {
+              hit = &e;
+              break;
+            }
           }
         } catch (...) {
         }
       } else {
         for (auto it = history.entries.rbegin();
              it != history.entries.rend(); ++it) {
-          if (it->rfind(rest, 0) == 0) {
-            hit = *it;
+          if (it->command.rfind(rest, 0) == 0) {
+            hit = &*it;
             break;
           }
         }
       }
-      if (hit) {
-        expanded = *hit;
+      if (hit != nullptr && hit->redacted) {
+        render::RenderError(
+            "history",
+            std::format("entry {} had an argument redacted at capture",
+                        hit->seq),
+            "the marker is not the value — retype the command",
+            renderer);
+        continue;
+      }
+      if (hit != nullptr) {
+        expanded = hit->command;
         std::cout << expanded << '\n';
       }
     }
@@ -832,20 +1222,61 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     // faults, the crash log names the exact input that triggered it
     // (the s5 `set i<tab>` diagnosis).
     signals::SetLastCommand(line);
-    reader->AddHistory(line);
+
+    auto tokens = Tokenize(line);
+
+    // REDACTION HAPPENS HERE, before anything records the line —
+    // the line editor's own in-memory history included. Everything
+    // downstream of this point that persists text uses `recorded`;
+    // only the dispatch below sees the real argument. A secret that
+    // reaches replxx is a secret one Ctrl-R away from whoever sits
+    // down at this console next, and a secret that reaches the
+    // journal is on the disk of an audited box forever.
+    const auto redaction =
+        RedactTokens(s.tree, s.adapter->GetSchema(), tokens);
+    // When nothing was replaced, keep the operator's own spacing:
+    // the token join is only needed where a token changed.
+    const std::string recorded =
+        redaction.redacted ? redaction.line : line;
+
+    reader->AddHistory(recorded);
     if (record) {
-      *record << line << '\n';
+      *record << recorded << '\n';
       record->flush();
     }
     // Macro recording captures every line except the macro control
     // verbs themselves, so the saved file doesn't include its own
-    // begin/end instructions.
+    // begin/end instructions. A macro is a file on the disk like any
+    // other, so it gets the redacted text too — a macro that replays
+    // a password is a password stored in ~/.einheit/macros.
     if (macro_recording && !line.starts_with("macro ")) {
-      *macro_recording << line << '\n';
+      *macro_recording << recorded << '\n';
       macro_recording->flush();
     }
 
-    auto tokens = Tokenize(line);
+    // The journal entry is written BEFORE dispatch, not after. A
+    // command that takes the box down is exactly the command whose
+    // record matters most, and an entry appended on the way back is
+    // the entry that never gets written.
+    HistoryEntry hist_entry;
+    hist_entry.session = history_session;
+    hist_entry.mode = s.session.in_configure
+                          ? HistoryMode::Configure
+                          : HistoryMode::Operational;
+    hist_entry.command = recorded;
+    hist_entry.redacted = redaction.redacted;
+    std::uint64_t hist_seq = 0;
+    if (auto appended = AppendEntry(history, std::move(hist_entry));
+        appended) {
+      hist_seq = *appended;
+    } else if (!history_write_warned) {
+      // Say it once. A history that stopped being durable is worth
+      // one line; it is not worth one line per command.
+      history_write_warned = true;
+      std::cerr << std::format("history: not recording — {}\n",
+                               appended.error().message);
+    }
+
     // `time <cmd>` prefix — strip it, wrap the dispatch with a
     // wall-clock timer and print the total at the end.
     bool time_it = false;
@@ -904,17 +1335,28 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
       }
     }
     if (result) {
-      if (s.locked) {
-        // In-memory only: don't touch the on-disk history file.
-        history.entries.push_back(line);
-        if (history.entries.size() > history.max_entries) {
-          history.entries.erase(
-              history.entries.begin(),
-              history.entries.begin() +
-                  (history.entries.size() - history.max_entries));
+      // The commit join. The id comes out of the daemon's own reply
+      // to this very command and from nowhere else — not from a
+      // count, not from the newest commit, not from `id + 1`. When
+      // the reply carries none, the entry says which KIND of none it
+      // was rather than being left to look like a command that
+      // changed nothing.
+      if (parsed->spec->produces_commit) {
+        if (!result->response ||
+            result->response->status ==
+                protocol::ResponseStatus::Error) {
+          (void)AmendOutcome(history, hist_seq,
+                             CommitJoin::NoCommitProduced,
+                             std::nullopt);
+        } else if (const auto id =
+                       confd::CommitIdOf(*result->response);
+                   id) {
+          (void)AmendOutcome(history, hist_seq, CommitJoin::Recorded,
+                             *id);
+        } else {
+          (void)AmendOutcome(history, hist_seq,
+                             CommitJoin::DaemonGaveNone, std::nullopt);
         }
-      } else {
-        (void)Append(history, line);
       }
       s.stats.commands += 1;
       if (parsed->spec->wire_command == "commit" &&
@@ -936,6 +1378,15 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
       }
     }
     if (!result) {
+      // A commit rejected BEFORE the wire — no session, no transport,
+      // role refused — produced no commit just as surely as one the
+      // daemon turned down. Recording only the daemon's refusals
+      // would leave the pre-wire ones looking like commands that were
+      // never capable of committing.
+      if (parsed->spec->produces_commit) {
+        (void)AmendOutcome(history, hist_seq,
+                           CommitJoin::NoCommitProduced, std::nullopt);
+      }
       s.stats.errors += 1;
       render::RenderError("dispatch", result.error().message, "",
                           renderer);
@@ -1409,6 +1860,12 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
                 "", renderer);
           }
         }
+      } else if (parsed->spec->path == "history") {
+        ShowHistoryTable(history, *parsed, renderer);
+      } else if (parsed->spec->path == "history explore") {
+        OpenHistoryExplorer(s, history, renderer);
+      } else if (parsed->spec->path == "history replay") {
+        ReplayHistoryRange(s, history, *parsed, renderer);
       } else if (parsed->spec->path == "alias") {
         // `alias`                       → list
         // `alias <name> <expansion...>` → define or replace

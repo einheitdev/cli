@@ -21,6 +21,13 @@ auto Make(std::string path, std::string wire, std::string help,
   return s;
 }
 
+// Mark a verb as one whose successful reply carries a commit id, so
+// the history journal records the commit it produced.
+auto MakesCommit(CommandSpec s) -> CommandSpec {
+  s.produces_commit = true;
+  return s;
+}
+
 auto WithArg(CommandSpec s, std::string name, std::string help,
              bool required = true) -> CommandSpec {
   ArgSpec a;
@@ -81,7 +88,25 @@ auto RegisterCoreGlobals(CommandTree &tree)
                     "`help`)"),
       Make("exit", "", "Exit the shell"),
       Make("quit", "", "Exit the shell"),
-      Make("history", "", "Show the current user's command history"),
+      WithArg(Make("history", "",
+                   "Show this user's command history: when, mode, "
+                   "and the commit each config command produced"),
+              "count", "Show only the last <count> entries",
+              /*required=*/false),
+      // Full-screen browser. Separate path rather than a flag on
+      // `history` so `?` and TAB show it to an operator who does not
+      // already know it exists — the deployment rehearsal found that
+      // a surface nobody can discover is a surface nobody uses.
+      Make("history explore", "",
+           "Browse history full-screen: filter to config commands, "
+           "jump to a commit's diff, roll back to before it"),
+      WithArg(WithArg(Make("history replay", "",
+                           "Re-send a run of recorded commands into "
+                           "a fresh candidate (nothing is committed)",
+                           RoleGate::AdminOnly),
+                      "from", "First history id to replay"),
+              "to", "Last history id (defaults to <from>)",
+              /*required=*/false),
       Make("alias", "",
            "List aliases; `alias <name> <expansion...>` to define, "
            "`alias delete <name>` to remove. Persists to "
@@ -144,14 +169,16 @@ auto RegisterConfigGlobals(CommandTree &tree)
            "Take configure mode from another session, discarding its "
            "candidate",
            RoleGate::AdminOnly),
-      Make("commit", "commit", "Apply the candidate configuration",
-           RoleGate::AdminOnly, true),
+      MakesCommit(Make("commit", "commit",
+                       "Apply the candidate configuration",
+                       RoleGate::AdminOnly, true)),
       // commit-confirmed: apply AND arm a server-side auto-revert timer.
       // The anti-lockout feature — if `confirm` doesn't arrive within
       // the window, confd rolls back automatically.
-      WithArg(Make("commit confirmed", "commit_confirmed",
-                   "Apply, then auto-revert unless confirmed in time",
-                   RoleGate::AdminOnly, true),
+      WithArg(MakesCommit(Make(
+                  "commit confirmed", "commit_confirmed",
+                  "Apply, then auto-revert unless confirmed in time",
+                  RoleGate::AdminOnly, true)),
               "minutes", "Minutes to wait for `confirm`"),
       // Confirm an outstanding commit-confirmed window. No session
       // required — you reconnect after being locked out and confirm.
@@ -166,21 +193,24 @@ auto RegisterConfigGlobals(CommandTree &tree)
       // strips path tokens that don't correspond to argument
       // slots, so otherwise both arrive as `rollback` with
       // empty args.
-      Make("rollback previous", "rollback_previous",
-           "Roll back to the previous commit", RoleGate::AdminOnly),
+      MakesCommit(Make("rollback previous", "rollback_previous",
+                       "Roll back to the previous commit",
+                       RoleGate::AdminOnly)),
       // Rescue config (Junos parity). Applies immediately like the
       // other rollback verbs rather than staging a candidate — it is
       // the verb an operator reaches for when the box is broken.
       // `save rescue` writes the slot; "rescue" is a reserved config
       // name, not a separate save verb.
-      Make("rollback rescue", "rollback_rescue",
-           "Restore the saved rescue configuration and commit it",
-           RoleGate::AdminOnly),
+      MakesCommit(Make(
+          "rollback rescue", "rollback_rescue",
+          "Restore the saved rescue configuration and commit it",
+          RoleGate::AdminOnly)),
       // Roll back to a specific committed revision by id. Distinct wire
       // verb so the id survives path-token stripping.
-      WithArg(Make("rollback to", "rollback_to",
-                   "Re-apply a specific committed revision",
-                   RoleGate::AdminOnly),
+      WithArg(MakesCommit(Make("rollback to", "rollback_to",
+                               "Re-apply a specific committed "
+                               "revision",
+                               RoleGate::AdminOnly)),
               "id", "Commit id from `show commits`"),
       WithArg(WithArg(Make("set", "set",
                            "Set a candidate-config value at a "

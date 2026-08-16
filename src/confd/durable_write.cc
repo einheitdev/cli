@@ -119,4 +119,60 @@ auto WriteFileDurably(const std::string &path, const std::string &content)
   return {};
 }
 
+auto AppendLineDurably(const std::string &path, const std::string &record)
+    -> std::expected<void, Error<DurableWriteError>> {
+  if (record.find('\n') != std::string::npos) {
+    return std::unexpected(MakeError(
+        DurableWriteError::WriteFailed,
+        "a journal record may not contain a newline — escape it "
+        "before appending, or the file gains a record nobody wrote"));
+  }
+  const fs::path final_path(path);
+  std::error_code ec;
+  if (final_path.has_parent_path()) {
+    fs::create_directories(final_path.parent_path(), ec);
+    if (ec) {
+      return std::unexpected(MakeError(
+          DurableWriteError::DirFailed,
+          std::format("cannot create directory for {}: {}", path,
+                      ec.message())));
+    }
+  }
+  // Whether we created the file decides whether the DIRECTORY needs an
+  // fsync: without one, the first record's bytes are durable while the
+  // directory entry naming them is not, and the whole file can be gone
+  // after a power cut.
+  const bool existed = fs::exists(final_path, ec);
+  const int fd =
+      ::open(final_path.c_str(), O_WRONLY | O_APPEND | O_CREAT, 0600);
+  if (fd < 0) {
+    return std::unexpected(
+        MakeError(DurableWriteError::WriteFailed,
+                  std::format("cannot open {} for append", path)));
+  }
+  if (!WriteAll(fd, record + "\n")) {
+    ::close(fd);
+    return std::unexpected(
+        MakeError(DurableWriteError::WriteFailed,
+                  std::format("append to {} failed", path)));
+  }
+  if (::fsync(fd) != 0) {
+    ::close(fd);
+    return std::unexpected(
+        MakeError(DurableWriteError::SyncFailed,
+                  std::format("fsync of {} failed", path)));
+  }
+  if (::close(fd) != 0) {
+    return std::unexpected(
+        MakeError(DurableWriteError::SyncFailed,
+                  std::format("close of {} failed", path)));
+  }
+  if (!existed && !SyncParentDir(final_path)) {
+    return std::unexpected(MakeError(
+        DurableWriteError::SyncFailed,
+        std::format("fsync of the directory holding {} failed", path)));
+  }
+  return {};
+}
+
 }  // namespace einheit::cli::confd

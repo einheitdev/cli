@@ -58,6 +58,16 @@ class LineReader {
   /// history isn't persisted.
   virtual auto AddHistory(const std::string &line) -> void = 0;
 
+  /// Load previously persisted lines, oldest first, before the first
+  /// ReadLine. Without this the reader's Ctrl-R and its arrow keys
+  /// see only the CURRENT session, which makes a persistent history
+  /// file something the operator can read and not something they can
+  /// search — the gap that made "persistent history" true on disk and
+  /// false at the prompt.
+  /// @param lines Command lines in chronological order.
+  virtual auto SeedHistory(const std::vector<std::string> &lines)
+      -> void = 0;
+
   /// Install or replace the tab-completion callback.
   virtual auto SetCompletion(CompletionFn fn) -> void = 0;
 

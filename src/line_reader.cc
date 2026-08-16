@@ -47,6 +47,7 @@ class StdinReader : public LineReader {
     return line;
   }
   auto AddHistory(const std::string &) -> void override {}
+  auto SeedHistory(const std::vector<std::string> &) -> void override {}
   auto SetCompletion(CompletionFn) -> void override {}
   auto SetHelp(HelpFn) -> void override {}
 };
@@ -143,6 +144,32 @@ class ReplxxReader : public LineReader {
           return rx_.invoke(
               replxx::Replxx::ACTION::COMMIT_LINE, code);
         }));
+    // Prefix-filtered history on the arrow keys. Typing `show` and
+    // pressing UP must walk only the `show …` lines: on a box whose
+    // history is dominated by one verb, an unfiltered UP is a key you
+    // hold down rather than a key you use. replxx has the search but
+    // binds it to meta-p/meta-n, which nobody discovers; the arrows
+    // are where an operator looks for it.
+    //
+    // Direction is carried in the code point the action receives —
+    // meta-p searches backwards, anything else forwards — so the
+    // bindings pass those through rather than inventing a flag. With
+    // an empty line the prefix is empty and the behaviour degrades
+    // exactly to plain history-previous/next.
+    rx_.bind_key(replxx::Replxx::KEY::UP, NoThrow(
+        [this](char32_t) -> replxx::Replxx::ACTION_RESULT {
+          ClearMenu();
+          return rx_.invoke(
+              replxx::Replxx::ACTION::HISTORY_COMMON_PREFIX_SEARCH,
+              replxx::Replxx::KEY::meta('p'));
+        }));
+    rx_.bind_key(replxx::Replxx::KEY::DOWN, NoThrow(
+        [this](char32_t) -> replxx::Replxx::ACTION_RESULT {
+          ClearMenu();
+          return rx_.invoke(
+              replxx::Replxx::ACTION::HISTORY_COMMON_PREFIX_SEARCH,
+              replxx::Replxx::KEY::meta('n'));
+        }));
     // The grid must be painted AFTER replxx's own post-key refresh
     // (whose erase-below would wipe it). MenuStep schedules this
     // synthetic key; its handler runs on the next loop iteration,
@@ -172,6 +199,18 @@ class ReplxxReader : public LineReader {
 
   auto AddHistory(const std::string &line) -> void override {
     if (!line.empty()) rx_.history_add(line);
+  }
+
+  auto SeedHistory(const std::vector<std::string> &lines)
+      -> void override {
+    // Oldest first, so replxx's own notion of "previous" matches the
+    // operator's. The seed is what makes Ctrl-R search yesterday's
+    // session and not just this one.
+    rx_.set_max_history_size(
+        std::max<int>(1000, static_cast<int>(lines.size()) + 1));
+    for (const auto &l : lines) {
+      if (!l.empty()) rx_.history_add(l);
+    }
   }
 
   auto SetCompletion(CompletionFn fn) -> void override {

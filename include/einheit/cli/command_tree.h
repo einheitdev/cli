@@ -54,6 +54,12 @@ struct ArgSpec {
   /// Optional schema type reference for validation/completion. Empty
   /// means free-form string.
   std::string type_ref;
+  /// This argument carries a secret. The framework replaces it with
+  /// the redaction marker BEFORE the command line is recorded, so the
+  /// history file never holds it (see redact.h). Declaring it here is
+  /// the contract; the redactor's name heuristic is only the net that
+  /// catches a product which forgot.
+  bool secret = false;
 };
 
 /// Declarative description of one verb/noun command.
@@ -73,6 +79,18 @@ struct CommandSpec {
   std::string help;
   /// True iff this command needs a candidate-config session.
   bool requires_session = false;
+  /// True iff a successful run of this command can produce a config
+  /// commit, and its reply therefore carries the id.
+  ///
+  /// The history journal reads the id out of that reply and records
+  /// it against the command (see history.h). The flag is what makes
+  /// the join declarative rather than a list of verb names inside the
+  /// shell: a product whose apply verb is spelled `apply system`
+  /// rather than `commit` sets this and gets the join, and a verb
+  /// that merely MENTIONS a commit — `confirm`, which names the one
+  /// it is confirming — leaves it false and is not credited with a
+  /// commit it did not make.
+  bool produces_commit = false;
   /// True iff the last declared argument absorbs everything after it.
   ///
   /// Surplus tokens are normally operator error (see the arity check

@@ -96,6 +96,11 @@ struct Node {
   bool required = false;
   /// Optional stringified default value.
   std::optional<std::string> default_value;
+  /// The value at this path is a secret: a password, a pre-shared
+  /// key, a token. The framework redacts it out of command history at
+  /// capture time (see redact.h), so it never reaches the disk. A
+  /// product declares this in its schema YAML with `secret: true`.
+  bool secret = false;
   /// The actual shape of the node.
   std::variant<PrimitiveSpec, ListSpec, MapSpec, ObjectSpec,
                CustomTypeSpec>
@@ -189,6 +194,16 @@ auto ValidatePath(const Schema &schema, const std::string &path,
 /// @param path Dotted path to resolve.
 /// @returns true iff the path names a node in the schema.
 auto HasPath(const Schema &schema, const std::string &path) -> bool;
+
+/// Whether the value at `path` is declared secret. An unresolvable
+/// path answers false — the caller must not read that as "safe", only
+/// as "the schema has nothing to say", which is why the redactor also
+/// carries a name-shaped safety net that does not depend on the path
+/// resolving at all (see redact.h).
+/// @param schema Schema to walk.
+/// @param path Dotted path to resolve.
+/// @returns true iff the node exists and declares `secret: true`.
+auto IsSecretPath(const Schema &schema, const std::string &path) -> bool;
 
 /// Compute tab-completion candidates for a partial dotted path.
 /// @param schema Schema to walk.

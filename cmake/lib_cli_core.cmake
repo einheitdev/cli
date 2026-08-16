@@ -12,6 +12,7 @@ set(_cli_core_sources
   src/confd/memory_backend.cc
   src/confd/store.cc
   src/confd/durable_write.cc
+  src/confd/commit_reply.cc
   src/confd/boot_report.cc
   src/confd/edit_lock.cc
   src/confd/config_file.cc
@@ -28,6 +29,8 @@ set(_cli_core_sources
   src/target_config.cc
   src/workstation_state.cc
   src/history.cc
+  src/history_explorer.cc
+  src/redact.cc
   src/aliases.cc
   src/line_reader.cc
   src/locked_sandbox.cc
@@ -63,6 +66,7 @@ target_link_libraries(cli_core_obj
     spdlog::spdlog
     CLI11::CLI11
     replxx::replxx
+    ftxui::component
 )
 
 add_library(einheit_cli STATIC
@@ -84,4 +88,5 @@ target_link_libraries(einheit_cli
     spdlog::spdlog
     CLI11::CLI11
     replxx::replxx
+    ftxui::component
 )
