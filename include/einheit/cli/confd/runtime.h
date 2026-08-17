@@ -14,6 +14,7 @@
 #ifndef INCLUDE_EINHEIT_CLI_CONFD_RUNTIME_H_
 #define INCLUDE_EINHEIT_CLI_CONFD_RUNTIME_H_
 
+#include <chrono>
 #include <cstddef>
 #include <expected>
 #include <memory>
@@ -25,6 +26,7 @@
 #include "einheit/cli/confd/boot_report.h"
 #include "einheit/cli/confd/config_backend.h"
 #include "einheit/cli/confd/edit_lock.h"
+#include "einheit/cli/confd/health.h"
 #include "einheit/cli/confd/store.h"
 #include "einheit/cli/error.h"
 #include "einheit/cli/protocol/envelope.h"
@@ -49,6 +51,30 @@ struct RuntimeOptions {
   /// by `load factory`. Empty (or missing on disk) means the factory
   /// configuration is the empty configuration.
   std::string factory_config;
+
+  /// The health checks `commit auto` may arm. Null — the default —
+  /// means this runtime has no health surface and `commit auto` is
+  /// REFUSED, never quietly downgraded to `commit confirmed`. A box
+  /// that accepts a check it cannot run and then reverts on the
+  /// deadline looks exactly like a box whose check failed.
+  ///
+  /// Shared rather than owned: the same vocabulary is registered once
+  /// by the product's main() and read by the runtime from a worker
+  /// thread.
+  std::shared_ptr<const HealthRegistry> health;
+  /// Hard timeout for ONE evaluation of a check. Capped in practice by
+  /// whatever is left of the confirm window — a check may not outlive
+  /// the deadline it exists to close.
+  std::chrono::milliseconds health_timeout{std::chrono::seconds(60)};
+  /// Gap between evaluations of a REPEATABLE check.
+  ///
+  /// A repeatable check is re-read for the whole window rather than
+  /// sampled once at t=0. That is the difference between "this link
+  /// was idle for the first ten seconds" and "this link is dead": a
+  /// quiet interface that carries one packet at minute four of a
+  /// five-minute window confirms, and a single reading would have
+  /// rolled that box back.
+  std::chrono::milliseconds health_interval{std::chrono::seconds(5)};
 };
 
 /// What a boot-time apply did.

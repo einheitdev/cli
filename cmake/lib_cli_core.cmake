@@ -11,6 +11,7 @@ set(_cli_core_sources
   src/confd/runtime.cc
   src/confd/memory_backend.cc
   src/confd/store.cc
+  src/confd/health.cc
   src/confd/durable_write.cc
   src/confd/commit_reply.cc
   src/confd/configure_reply.cc

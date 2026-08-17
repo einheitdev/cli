@@ -28,6 +28,15 @@ auto MakesCommit(CommandSpec s) -> CommandSpec {
   return s;
 }
 
+// A verb whose trailing arguments are a phrase of unknown length. Only
+// for verbs that carry another grammar inside their own — `commit auto
+// 5 counter wan_total increasing` is one command, and the check is
+// three words this tree has no business counting.
+auto Variadic(CommandSpec s) -> CommandSpec {
+  s.variadic = true;
+  return s;
+}
+
 auto WithArg(CommandSpec s, std::string name, std::string help,
              bool required = true) -> CommandSpec {
   ArgSpec a;
@@ -192,6 +201,22 @@ auto RegisterConfigGlobals(CommandTree &tree)
                   "Apply, then auto-revert unless confirmed in time",
                   RoleGate::AdminOnly, true)),
               "minutes", "Minutes to wait for `confirm`"),
+      // Health-gated commit: the same window, with a second source of
+      // confirmation — the box itself. Only a HEALTHY verdict confirms;
+      // a check that fails, hangs, crashes or cannot be run leaves the
+      // deadline exactly where `commit confirmed` would have left it,
+      // and the timer does the rollback. The operator override stays in
+      // both directions: `confirm` early, `rollback` now.
+      Variadic(WithArg(
+          WithArg(MakesCommit(Make(
+                      "commit auto", "commit_auto",
+                      "Apply, then let a health check confirm — or "
+                      "auto-revert if it never says the box is healthy",
+                      RoleGate::AdminOnly, true)),
+                  "minutes", "Minutes to wait for a healthy verdict"),
+          "check",
+          "The health check, e.g. `counter wan_total increasing` or "
+          "`script /usr/local/bin/healthy.sh`")),
       // Confirm an outstanding commit-confirmed window. No session
       // required — you reconnect after being locked out and confirm.
       Make("confirm", "confirm",

@@ -77,6 +77,17 @@ auto EncodeString(const std::string &s) -> std::vector<std::uint8_t> {
   return std::vector<std::uint8_t>(s.begin(), s.end());
 }
 
+// Join for the one place a refusal has to print a vocabulary.
+auto JoinWith(const std::vector<std::string> &v, std::string_view sep)
+    -> std::string {
+  std::string out;
+  for (const auto &s : v) {
+    if (!out.empty()) out += sep;
+    out += s;
+  }
+  return out;
+}
+
 // The renderer gives `message` one line and truncates the overflow, so
 // anything the operator needs in order to act belongs in `hint`, which
 // gets its own line — not appended to the message where it is exactly
@@ -149,6 +160,24 @@ struct Runtime::Impl {
   std::condition_variable cv;
   std::thread timer;
   std::atomic<bool> stop{false};
+
+  // The health surface behind `commit auto`.
+  std::shared_ptr<const HealthRegistry> health;
+  std::chrono::milliseconds health_timeout{std::chrono::seconds(60)};
+  std::chrono::milliseconds health_interval{std::chrono::seconds(5)};
+  // Bumped every time a window is armed. A worker compares it on every
+  // wakeup and exits when it is stale, which is how a check belonging
+  // to a window that has already been confirmed, superseded or
+  // reverted stops without anyone having to reach into it.
+  std::uint64_t health_gen = 0;
+  // Workers, with a flag each says it has finished by. They cannot be
+  // joined from a request handler — HandleRequest holds `mu` for the
+  // whole request and a worker mid-evaluation will want it — so a
+  // finished worker is joined by the NEXT arm, and any survivor by the
+  // destructor. The flag is set as the worker's last act, so joining
+  // one that has set it cannot block.
+  std::vector<std::pair<std::shared_ptr<std::atomic<bool>>, std::thread>>
+      health_workers;
 
   explicit Impl(ConfigBackend &b) : backend(b) {}
 
@@ -601,6 +630,19 @@ auto AutoRevert(Runtime::Impl &d) -> void {
   note.command = "auto_revert";
   note.user = "confd";
   const auto reverted_to = d.pending.rollback_to;
+  // Why the window lapsed, when something was watching it. A rollback
+  // an operator cannot explain is a rollback they will disable.
+  std::string because;
+  if (!d.pending.check.empty()) {
+    because = std::format(
+        "; check `{}` never returned healthy (last: {}{}{}, {} run{})",
+        d.pending.check,
+        d.pending.check_state.empty() ? std::string("not_run")
+                                      : d.pending.check_state,
+        d.pending.check_detail.empty() ? "" : " — ",
+        d.pending.check_detail, d.pending.check_runs,
+        d.pending.check_runs == 1 ? "" : "s");
+  }
   auto applied = d.backend.Apply(target);
   if (applied) {
     CommitRecord c;
@@ -617,8 +659,8 @@ auto AutoRevert(Runtime::Impl &d) -> void {
   d.pending = PendingConfirm{};
   d.Persist(note);
   d.Emit(note, "auto-revert", applied.has_value(),
-         applied ? std::format("commit-confirm expired; reverted to commit {}",
-                               reverted_to)
+         applied ? std::format("commit-confirm expired; reverted to commit {}{}",
+                               reverted_to, because)
                  : applied.error().message);
 }
 
@@ -770,6 +812,226 @@ auto HandleCommitConfirmed(Runtime::Impl &d, const protocol::Request &req)
   return r;
 }
 
+// Everything `commit auto` adds to `commit confirmed`: a check, a
+// worker that evaluates it for as long as the window is open, and the
+// single narrow power that check has — to confirm.
+//
+// It has no other power. It cannot shorten the deadline, it cannot
+// roll back, it cannot re-arm. That asymmetry IS the fail-closed
+// design: a check that is broken, hung, killed or absent leaves the
+// window exactly as `commit confirmed` would have left it, and the
+// timer that was already there does the rollback.
+
+// Join every worker that has finished. Called with `mu` held; safe
+// because a worker sets its flag as its last act and is therefore not
+// waiting on anything by the time we look.
+auto ReapHealthWorkers(Runtime::Impl &d) -> void {
+  auto it = d.health_workers.begin();
+  while (it != d.health_workers.end()) {
+    if (it->first->load()) {
+      if (it->second.joinable()) it->second.join();
+      it = d.health_workers.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+// Record one evaluation against the window it belongs to. Caller holds
+// mu. Returns false when the window is no longer ours, which is the
+// worker's signal to stop.
+auto RecordHealthResult(Runtime::Impl &d, std::uint64_t gen,
+                        CommitId target, const HealthResult &res) -> bool {
+  if (d.stop.load() || gen != d.health_gen) return false;
+  if (!d.pending.armed || d.pending.pending_commit != target) return false;
+  d.pending.check_state = std::string(HealthVerdictWord(res.verdict));
+  d.pending.check_detail = res.detail;
+  d.pending.check_runs += 1;
+  return true;
+}
+
+// The worker. Runs the check, and confirms on — and only on — a
+// healthy verdict.
+auto HealthLoop(Runtime::Impl &d, std::uint64_t gen, CommitId target,
+                HealthCheck check,
+                std::shared_ptr<std::atomic<bool>> done) -> void {
+  // The abort callback is read from inside a check that may be
+  // sleeping or waiting on a child, so it must not take `mu`. `stop`
+  // is atomic for exactly this.
+  auto aborted = [&d] { return d.stop.load(); };
+
+  auto probe = d.health ? d.health->Build(check) : nullptr;
+  while (true) {
+    std::int64_t remaining_ms = 0;
+    std::chrono::milliseconds per_run{0};
+    {
+      std::unique_lock<std::mutex> lk(d.mu);
+      if (d.stop.load() || gen != d.health_gen) break;
+      if (!d.pending.armed || d.pending.pending_commit != target) break;
+      remaining_ms = d.pending.deadline_epoch_ms - NowMs();
+      if (remaining_ms <= 0) break;  // the timer owns it from here
+      // A check may never outlive the deadline it exists to close: the
+      // rollback must not wait on it.
+      per_run = std::min(d.health_timeout,
+                         std::chrono::milliseconds(remaining_ms));
+      if (probe == nullptr) {
+        HealthResult res;
+        res.verdict = HealthVerdict::kCouldNotRun;
+        res.detail = std::format(
+            "`{}` could not be built on this box — nothing is watching "
+            "this window and it will roll back on the deadline",
+            check.text);
+        protocol::Request note;
+        note.command = "commit_auto_check";
+        note.user = "confd";
+        RecordHealthResult(d, gen, target, res);
+        d.Persist(note);
+        d.Emit(note, "commit auto", false, res.detail);
+        break;
+      }
+    }
+
+    HealthContext ctx;
+    ctx.timeout = per_run;
+    ctx.aborted = aborted;
+    // Evaluated with `mu` RELEASED. A sixty-second check holding the
+    // runtime lock would block every other session on the box,
+    // including the `confirm` and the `rollback` an operator reaches
+    // for when they can see the check is wrong.
+    const HealthResult res = probe->Evaluate(ctx);
+
+    {
+      std::unique_lock<std::mutex> lk(d.mu);
+      if (!RecordHealthResult(d, gen, target, res)) break;
+      protocol::Request note;
+      note.command = "commit_auto_check";
+      note.user = "confd";
+      if (res.verdict == HealthVerdict::kHealthy) {
+        // The one thing a check can do.
+        const auto confirmed = d.pending.pending_commit;
+        d.pending = PendingConfirm{};
+        d.Persist(note);
+        d.cv.notify_all();  // stand the revert timer down
+        d.Emit(note, "commit auto", true,
+               std::format("check `{}` confirmed commit {}: {}",
+                           check.text, confirmed, res.detail));
+        break;
+      }
+      d.Persist(note);
+      d.Emit(note, "commit auto", false,
+             std::format("check `{}` returned {}: {}", check.text,
+                         HealthVerdictWord(res.verdict), res.detail));
+      if (!check.repeatable) {
+        // The script contract is one run under one hard timeout. An
+        // operator's program may do anything; running it again is not
+        // ours to decide, so the deadline takes it from here.
+        break;
+      }
+      // Wait out the interval, or wake early if the window is resolved
+      // or the daemon is stopping.
+      d.cv.wait_for(lk, d.health_interval);
+    }
+  }
+  done->store(true);
+}
+
+auto HandleCommitAuto(Runtime::Impl &d, const protocol::Request &req)
+    -> protocol::Response {
+  if (!d.active) {
+    d.Emit(req, "commit auto", false, "no session");
+    return ErrorResponse(req, "no_session",
+                         "nothing to commit — run `configure`");
+  }
+  if (req.args.size() < 2) {
+    d.Emit(req, "commit auto", false, "bad args");
+    return ErrorResponse(req, "bad_args",
+                         "usage: commit auto <minutes> <check>",
+                         d.health ? std::format("checks this box knows: {}",
+                                                JoinWith(d.health->Grammars(),
+                                                         "; "))
+                                  : std::string());
+  }
+  auto minutes = ParseMinutes(req.args[0]);
+  if (!minutes) {
+    d.Emit(req, "commit auto", false, "bad minutes");
+    return ErrorResponse(req, "bad_args",
+                         "commit auto <minutes> <check>: minutes must be "
+                         "positive");
+  }
+  // No registry means no health surface. Refused, not degraded: a box
+  // that accepts a check it cannot run and reverts on the deadline is
+  // indistinguishable from a box whose check failed.
+  if (!d.health || d.health->Empty()) {
+    d.Emit(req, "commit auto", false, "no health checks");
+    return ErrorResponse(
+        req, "no_health_checks",
+        "this daemon registers no health checks, so there is nothing "
+        "that could confirm this commit",
+        "use `commit confirmed <minutes>` and confirm it yourself");
+  }
+  // Validated BEFORE anything is applied. A typo must cost a refusal,
+  // not a window that could never have confirmed and a rollback five
+  // minutes later.
+  const std::vector<std::string> tokens(req.args.begin() + 1,
+                                        req.args.end());
+  auto check = d.health->Parse(tokens);
+  if (!check) {
+    d.Emit(req, "commit auto", false, "bad check");
+    return ErrorResponse(req, "bad_check", check.error(),
+                         "nothing was applied");
+  }
+  if (!StillHoldsLock(d)) return LockLostResponse(d, req, "commit auto");
+  auto applied = ApplyAndRecord(d, req, d.active->candidate, d.active->author);
+  if (!applied) {
+    d.Emit(req, "commit auto", false, "apply failed");
+    return ErrorResponse(req, "apply_failed", applied.error().message);
+  }
+  ReleaseLock(d);
+  d.active.reset();
+  d.pending.armed = true;
+  d.pending.pending_commit = *applied;
+  d.pending.rollback_to =
+      d.history.size() >= 2 ? d.history[d.history.size() - 2].id : 0;
+  d.pending.deadline_epoch_ms =
+      NowMs() + static_cast<std::int64_t>(*minutes * 60000.0);
+  d.pending.check = check->text;
+  d.pending.check_state = "not_run";
+  d.pending.check_detail.clear();
+  d.pending.check_runs = 0;
+  d.Persist(req);
+  d.cv.notify_all();  // wake the revert timer
+
+  ReapHealthWorkers(d);
+  ++d.health_gen;
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  const auto gen = d.health_gen;
+  const auto target = *applied;
+  auto spec = *check;
+  d.health_workers.emplace_back(
+      done, std::thread([&d, gen, target, spec, done]() {
+        HealthLoop(d, gen, target, spec, done);
+      }));
+
+  d.Emit(req, "commit auto", true,
+         std::format("auto-revert armed for {} min; check `{}`", *minutes,
+                     check->text));
+  protocol::Response r;
+  r.id = req.id;
+  const auto secs = (d.pending.deadline_epoch_ms - NowMs()) / 1000;
+  const auto per_run = std::min(
+      d.health_timeout,
+      std::chrono::milliseconds(d.pending.deadline_epoch_ms - NowMs()));
+  // One field per line, because `check` is free text with spaces in it
+  // and the space-separated body `commit confirmed` replies with would
+  // deliver `counter` and silently drop `wan_total increasing`.
+  r.data = EncodeString(std::format(
+      "{}\nconfirm_within_s={}\ncheck_timeout_s={}\ncheck_repeats={}\n"
+      "check={}\n",
+      FormatCommitId(*applied), secs, per_run.count() / 1000,
+      check->repeatable ? "yes" : "no", check->text));
+  return r;
+}
+
 auto HandleConfirm(Runtime::Impl &d, const protocol::Request &req)
     -> protocol::Response {
   if (!d.pending.armed) {
@@ -798,7 +1060,24 @@ auto RollbackTo(Runtime::Impl &d, const protocol::Request &req,
     d.Emit(req, label, false, "apply failed");
     return ErrorResponse(req, "apply_failed", applied.error().message);
   }
-  d.Emit(req, label, true, "ok");
+  // An operator rollback RESOLVES an open confirm window, exactly as a
+  // plain commit does. Leaving it armed means a second revert fires
+  // later and writes `rollback_to` over the revision the operator
+  // deliberately chose — silently, minutes after they thought they had
+  // dealt with it. This is the "abort now" half of the override, and
+  // it has to actually end the window for `commit auto` to be safe:
+  // otherwise a health check that turns healthy AFTER the operator
+  // gave up goes on to confirm a window whose configuration is no
+  // longer running.
+  bool resolved = false;
+  if (d.pending.armed) {
+    d.pending = PendingConfirm{};
+    resolved = true;
+    d.Persist(req);
+    d.cv.notify_all();
+  }
+  d.Emit(req, label, true,
+         resolved ? "ok (resolved the pending confirm window)" : "ok");
   protocol::Response r;
   r.id = req.id;
   r.data = EncodeString(FormatCommitId(*applied));
@@ -1288,6 +1567,25 @@ auto HandleShowStatus(Runtime::Impl &d, const protocol::Request &req)
         "confirm_pending=yes\nconfirm_commit={}\n"
         "confirm_seconds_remaining={}\nconfirm_rollback_to={}\n",
         d.pending.pending_commit, remaining_s, d.pending.rollback_to);
+    // What is watching this window, and what it last saw. An operator
+    // deciding whether to `confirm` by hand needs the reason, not just
+    // the countdown — "the counter has not moved" and "the unit
+    // failed" call for opposite actions with the same seconds left.
+    if (!d.pending.check.empty()) {
+      txt += std::format(
+          "confirm_check={}\nconfirm_check_state={}\n"
+          "confirm_check_runs={}\n",
+          d.pending.check,
+          d.pending.check_state.empty() ? std::string("not_run")
+                                        : d.pending.check_state,
+          d.pending.check_runs);
+      if (!d.pending.check_detail.empty()) {
+        txt += std::format("confirm_check_detail={}\n",
+                           d.pending.check_detail);
+      }
+    } else {
+      txt += "confirm_check=<none — operator confirms>\n";
+    }
   } else {
     txt += "confirm_pending=no\n";
   }
@@ -1424,6 +1722,9 @@ Runtime::Runtime(ConfigBackend &backend, RuntimeOptions opts)
   impl_->state_dir = std::move(opts.state_dir);
   impl_->config_dir = std::move(opts.config_dir);
   impl_->factory_config = std::move(opts.factory_config);
+  impl_->health = std::move(opts.health);
+  impl_->health_timeout = opts.health_timeout;
+  impl_->health_interval = opts.health_interval;
 
   // Recover durable state if a state dir is configured and holds a
   // prior run. Persisted running/history is the authority (it survives
@@ -1472,6 +1773,26 @@ Runtime::Runtime(ConfigBackend &backend, RuntimeOptions opts)
     AutoRevert(*impl_);
   }
 
+  // A health check does NOT survive the restart, and the box says so.
+  //
+  // Re-running it here was the obvious alternative and it is wrong: a
+  // confd that is crash-looping would hand the configuration crashing
+  // it a fresh chance to be confirmed on every restart. The window is
+  // still armed, the deadline still stands, and `abandoned` is what
+  // `show status` reports until the operator confirms or it lapses.
+  if (impl_->pending.armed && !impl_->pending.check.empty()) {
+    impl_->pending.check_state = "abandoned";
+    impl_->pending.check_detail = std::format(
+        "this daemon restarted while `{}` was watching commit {}; "
+        "nothing is checking it now",
+        impl_->pending.check, impl_->pending.pending_commit);
+    protocol::Request note;
+    note.command = "commit_auto_check";
+    note.user = "confd";
+    impl_->Persist(note);
+    impl_->Emit(note, "commit auto", false, impl_->pending.check_detail);
+  }
+
   impl_->timer = std::thread([d = impl_.get()]() { TimerLoop(*d); });
 }
 
@@ -1482,6 +1803,16 @@ Runtime::~Runtime() {
   }
   impl_->cv.notify_all();
   if (impl_->timer.joinable()) impl_->timer.join();
+  // Health workers, with NO lock held: a worker may be inside a check
+  // and will want `mu` before it can see that we are stopping. `stop`
+  // is what it reads instead, and the script runner kills its child on
+  // it, so this join is bounded by one poll interval rather than by
+  // the check's timeout.
+  for (auto &[done, t] : impl_->health_workers) {
+    (void)done;
+    if (t.joinable()) t.join();
+  }
+  impl_->health_workers.clear();
   // The edit lock dies with the session: a runtime going down must not
   // leave configure mode wedged for the next process. A hard crash
   // skips this, which is what the stale-pid reclaim in AcquireEditLock
@@ -1683,6 +2014,7 @@ auto Runtime::HandleRequest(const protocol::Request &req)
   if (req.command == "commit_confirmed") {
     return HandleCommitConfirmed(d, req);
   }
+  if (req.command == "commit_auto") return HandleCommitAuto(d, req);
   if (req.command == "confirm") return HandleConfirm(d, req);
   if (req.command == "rollback") {
     const std::string mode =
