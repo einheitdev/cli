@@ -73,6 +73,17 @@ struct CommandSpec {
   std::string help;
   /// True iff this command needs a candidate-config session.
   bool requires_session = false;
+  /// True iff trailing tokens beyond `args` are payload rather than
+  /// operator error.
+  ///
+  /// The default is deliberately the strict one: a wire command
+  /// declares its full arity and surplus tokens are a mistake, so
+  /// `commit 5` fails rather than committing and dropping the 5.
+  /// That is right for almost every command and wrong for the few
+  /// whose last argument is genuinely an open expression — a match
+  /// filter, a search term — where the count cannot be known in
+  /// advance. Those declare it; nothing else should.
+  bool variadic = false;
 };
 
 /// Registry of all commands known to this CLI invocation. Populated

@@ -169,7 +169,7 @@ auto Parse(const CommandTree &tree,
   // `commit confirmed 5` or `rollback to 5`). Framework-local
   // verbs (help, watch, macro …) keep loose parsing: their extras
   // are free-form input the shell interprets itself.
-  if (!best->wire_command.empty() &&
+  if (!best->wire_command.empty() && !best->variadic &&
       out.args.size() > best->args.size()) {
     return std::unexpected(MakeError(
         CommandTreeError::UnknownCommand,

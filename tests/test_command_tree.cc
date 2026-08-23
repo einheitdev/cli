@@ -150,4 +150,59 @@ TEST(CommandTree, Completions) {
   EXPECT_EQ(c[0], "tunnels");
 }
 
+TEST(CommandTree, SurplusTokensAreRejectedByDefault) {
+  // The property `variadic` opts out of. `commit 5` must not commit
+  // and silently drop the 5 -- the operator meant `commit confirmed
+  // 5` or `rollback to 5`, and guessing which is worse than refusing.
+  CommandTree tree;
+  CommandSpec spec;
+  spec.path = "commit";
+  spec.wire_command = "commit";
+  ASSERT_TRUE(Register(tree, spec).has_value());
+
+  auto parsed = Parse(tree, {"commit", "5"}, RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(parsed.has_value());
+  EXPECT_EQ(parsed.error().code, CommandTreeError::UnknownCommand);
+}
+
+TEST(CommandTree, VariadicCommandKeepsTrailingTokens) {
+  // A match filter has no knowable arity: `show firewall rules match
+  // src 10.0.0.0/8 proto tcp` is one command with an open expression
+  // on the end. Declaring `variadic` makes those tokens payload, and
+  // they must arrive in order rather than being counted and dropped.
+  CommandTree tree;
+  CommandSpec spec;
+  spec.path = "show firewall rules";
+  spec.wire_command = "show_firewall_rules";
+  spec.variadic = true;
+  ASSERT_TRUE(Register(tree, spec).has_value());
+
+  auto parsed = Parse(tree,
+                      {"show", "firewall", "rules", "match", "src",
+                       "10.0.0.0/8"},
+                      RoleGate::AnyAuthenticated);
+  ASSERT_TRUE(parsed.has_value());
+  ASSERT_EQ(parsed->args.size(), 3u);
+  EXPECT_EQ(parsed->args[0], "match");
+  EXPECT_EQ(parsed->args[1], "src");
+  EXPECT_EQ(parsed->args[2], "10.0.0.0/8");
+}
+
+TEST(CommandTree, VariadicStillEnforcesRequiredArguments) {
+  // Opting out of the surplus check must not opt out of the arity
+  // check underneath it -- a required argument is still required.
+  CommandTree tree;
+  CommandSpec spec;
+  spec.path = "show firewall rules";
+  spec.wire_command = "show_firewall_rules";
+  spec.variadic = true;
+  spec.args.push_back(ArgSpec{.name = "zone", .required = true});
+  ASSERT_TRUE(Register(tree, spec).has_value());
+
+  auto missing =
+      Parse(tree, {"show", "firewall", "rules"}, RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(missing.has_value());
+  EXPECT_EQ(missing.error().code, CommandTreeError::MissingArgument);
+}
+
 }  // namespace einheit::cli
