@@ -513,8 +513,9 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
 
   s.stats.start = std::chrono::steady_clock::now();
 
-  render::Renderer renderer(std::cout, s.caps,
-                            render::OutputFormat::Table, theme);
+  render::Renderer renderer(
+      std::cout, s.caps,
+      s.format.value_or(render::OutputFormat::Table), theme);
 
   // Best-effort history load; absence of a backing file is fine.
   // In locked mode keep history strictly in-memory so a sandboxed

@@ -48,6 +48,15 @@ struct Shell {
   CommandTree tree;
   /// Effective terminal capabilities.
   render::TerminalCaps caps;
+  /// Output format for every renderer in this session.
+  ///
+  /// A session-wide setting rather than a per-command flag because
+  /// the caller who wants JSON wants it for everything -- a script
+  /// parsing one command's output and being handed a table for the
+  /// next is worse than no support at all. Unset means Table, which
+  /// is what a human at a terminal wants and what this was hardcoded
+  /// to before the field existed.
+  std::optional<render::OutputFormat> format;
   /// Colour palette used by every renderer in the shell. If left
   /// default-constructed, RunShell picks one via PickTheme(caps).
   std::optional<render::Theme> theme;
