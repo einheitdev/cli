@@ -1022,6 +1022,63 @@ auto HandleShowCommits(Runtime::Impl &d, const protocol::Request &req)
   return r;
 }
 
+/// `show boot` — what the last boot-restore did.
+///
+/// boot_report.h has said since it was written that this state needs
+/// a verb: without one, "the box came up wrong" has no answer short
+/// of reading the journal. The report was being written on every
+/// boot and read by nobody.
+///
+/// The load-bearing field is `stale`. A boot where the boot-restore
+/// unit never ran leaves the PREVIOUS boot's report in place, which
+/// would otherwise read as a healthy boot; comparing the recorded
+/// boot id against the live one turns that silent case into an
+/// explicit answer. That failure is not hypothetical — a systemd
+/// ordering cycle deleted the boot job on two of three boots.
+auto HandleShowBoot(Runtime::Impl &d, const protocol::Request &req)
+    -> protocol::Response {
+  protocol::Response r;
+  r.id = req.id;
+  std::optional<BootReport> rep;
+  if (!d.state_dir.empty()) {
+    if (auto loaded = LoadBootReport(d.state_dir);
+        loaded && loaded->has_value()) {
+      rep = **loaded;
+    }
+  }
+  if (!rep) rep = d.last_boot_report;
+
+  std::string body;
+  if (rep->timestamp.empty()) {
+    // Distinguished from a healthy boot on purpose. No report at all
+    // means the boot apply has never run on this box.
+    body += "have_report=false\n";
+    r.data = EncodeString(body);
+    return r;
+  }
+  const bool stale = !IsFromCurrentBoot(*rep, CurrentBootId());
+  body += "have_report=true\n";
+  body += std::format("stale={}\n", stale ? "true" : "false");
+  body += std::format("ok={}\n", rep->ok ? "true" : "false");
+  body += std::format("at={}\n", rep->timestamp);
+  body += std::format("revision={}\n", rep->applied_revision);
+  body += std::format("paths={}\n", rep->paths);
+  body += std::format("seeded_factory={}\n",
+                      rep->seeded_factory ? "true" : "false");
+  body += std::format("reverted_pending={}\n",
+                      rep->reverted_pending ? "true" : "false");
+  body += std::format("reconcile_added={}\n", rep->reconcile_added);
+  body += std::format("reconcile_conflicts={}\n",
+                      rep->reconcile_conflicts);
+  body += std::format("duration_ms={}\n", rep->duration_ms);
+  for (const auto &st : rep->steps) {
+    body += std::format("step={} ok={} detail={}\n", st.name,
+                        st.ok ? "true" : "false", st.detail);
+  }
+  r.data = EncodeString(body);
+  return r;
+}
+
 auto HandleShowCommit(Runtime::Impl &d, const protocol::Request &req)
     -> protocol::Response {
   if (req.args.empty()) {
@@ -1392,6 +1449,7 @@ auto Runtime::HandleRequest(const protocol::Request &req)
   }
   if (req.command == "show_config") return HandleShowConfig(d, req);
   if (req.command == "show_diff") return HandleShowDiff(d, req);
+  if (req.command == "show_boot") return HandleShowBoot(d, req);
   if (req.command == "show_commits") return HandleShowCommits(d, req);
   if (req.command == "show_commit") return HandleShowCommit(d, req);
   if (req.command == "show_status") return HandleShowStatus(d, req);
