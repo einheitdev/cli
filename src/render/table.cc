@@ -146,17 +146,90 @@ auto AlignedElement(const std::string &text, Align align)
 
 auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
                      const Theme &theme,
-                     const std::vector<std::size_t> &visible)
+                     const std::vector<std::size_t> &visible,
+                     std::size_t budget)
     -> ftxui::Element {
   using namespace ftxui;
   std::vector<std::vector<Element>> grid;
 
+  // Pin every column but the last to the width its content needs.
+  // FTXUI treats all of them as flexible -- each cell carries a
+  // `filler()` so it can align -- and when the natural width exceeds
+  // the terminal it shrinks them ALL in proportion. That cut
+  // `apply system confirmed` down to `apply syste` to make room for a
+  // sentence-long description, which is backwards: the command is the
+  // part the reader needs whole and the description is the part that
+  // can lose its tail. The last column absorbs the remainder, the way
+  // `gh` and `kubectl` lay a table out.
+  //
+  // The constraint goes on the cell elements rather than through
+  // `Table::SelectColumn`, which indexes FTXUI's internal grid --
+  // separators included -- so decorating "column 0" there widened a
+  // padding column and indented the whole table instead.
+  //
+  // `size(WIDTH, EQUAL, n)` is not enough on its own: a parent whose
+  // children demand more than the terminal shrinks them all anyway,
+  // EQUAL included. The column has to stop being flexible at all, so
+  // for pinned columns the text is padded here and the `filler()` is
+  // left out. Only the last column keeps one, and it is the only one
+  // that can lose its tail.
+  const auto content = ColumnWidthsFor(t, caps, visible);
+  // What the flexible last column may occupy. Everything else is
+  // rigid, so the remainder is arithmetic rather than negotiation --
+  // and handing FTXUI a row that already fits is the only way to stop
+  // it shrinking the rigid columns too. `size(WIDTH, EQUAL)` does not
+  // survive an over-budget parent; nothing does.
+  std::size_t fixed = 0;
+  for (std::size_t n = 0; n + 1 < visible.size(); ++n) {
+    fixed += content[n] + 2;
+  }
+  const std::size_t seps = visible.empty() ? 0 : visible.size() - 1;
+  const std::size_t last_avail =
+      (budget > fixed + seps + 2) ? budget - fixed - seps - 2 : 8;
+
+  const auto clip = [&](const std::string &txt) -> std::string {
+    if (txt.size() <= last_avail) return txt;
+    // Say that something was cut. A description that simply stops
+    // reads as a description that ended.
+    const std::string mark = caps.unicode ? "\u2026" : "...";
+    const std::size_t keep =
+        last_avail > mark.size() ? last_avail - mark.size() : 0;
+    return txt.substr(0, keep) + mark;
+  };
+
+  const auto rigid = [&](const std::string &txt, Align align,
+                         std::size_t i) -> Element {
+    const std::size_t w = content[i];
+    const std::size_t pad = w > txt.size() ? w - txt.size() : 0;
+    std::string body;
+    switch (align) {
+      case Align::Right:
+        body = " " + std::string(pad, ' ') + txt + " ";
+        break;
+      case Align::Center: {
+        const std::size_t left = pad / 2;
+        body = " " + std::string(left, ' ') + txt +
+               std::string(pad - left, ' ') + " ";
+        break;
+      }
+      case Align::Left:
+      default:
+        body = " " + txt + std::string(pad, ' ') + " ";
+        break;
+    }
+    return ftxui::text(body);
+  };
+
   // Header row — emphasis colour + bold.
   std::vector<Element> header;
   header.reserve(visible.size());
-  for (auto i : visible) {
-    Element h = AlignedElement(t.columns[i].header,
-                               t.columns[i].align) |
+  for (std::size_t n = 0; n < visible.size(); ++n) {
+    const auto i = visible[n];
+    const bool last = (n + 1 == visible.size());
+    Element h = (last ? AlignedElement(clip(t.columns[i].header),
+                                       t.columns[i].align)
+                      : rigid(t.columns[i].header,
+                              t.columns[i].align, n)) |
                 bold;
     if (!caps.force_plain && caps.colors != ColorDepth::None) {
       h = h | color(theme.emphasis);
@@ -169,12 +242,15 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
   for (const auto &row : t.rows) {
     std::vector<Element> ftx_row;
     ftx_row.reserve(visible.size());
-    for (auto i : visible) {
+    for (std::size_t n = 0; n < visible.size(); ++n) {
+      const auto i = visible[n];
+      const bool last = (n + 1 == visible.size());
       const Cell cell = (i < row.size()) ? row[i] : Cell{};
       const auto &col = t.columns[i];
       const Align align = cell.align.value_or(col.align);
       const auto display = DisplayText(cell, caps);
-      Element e = AlignedElement(display, align);
+      Element e = last ? AlignedElement(clip(display), align)
+                       : rigid(display, align, n);
       if (!caps.force_plain &&
           caps.colors != ColorDepth::None &&
           cell.semantic != Semantic::Default) {
@@ -187,6 +263,7 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
   }
 
   ftxui::Table ftx(grid);
+
   const auto line_style = caps.unicode ? LIGHT : EMPTY;
   // No outer frame — feels lighter, especially on small tables.
   // Keep only the inter-column verticals and a rule under the
@@ -213,16 +290,60 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
   const std::size_t budget = caps.width > 0 ? caps.width : 80;
   auto visible = ChooseVisible(t, caps, budget);
 
-  auto element = BuildFtxuiTable(t, caps, theme, visible);
+  auto element = BuildFtxuiTable(t, caps, theme, visible, budget);
+
+  // Size the screen ourselves rather than asking FTXUI to fit it.
+  // Every cell carries a `filler()` so it can align, which makes the
+  // table flexible in x -- and a flexible element has no natural
+  // width for `Dimension::Fit` to find, so FTXUI resolved it against
+  // the REAL terminal (80 columns when piped) and clipped the rest.
+  // `caps.width` was only ever consulted to decide which columns
+  // survive, never to decide how wide the result could be, so
+  // `--width 200` and a caps.width of 100 in the tests both rendered
+  // at 80 and cut `command` to `comman`.
+  //
+  // The natural width is already computed for the drop heuristic.
+  // Capping it at the budget keeps a narrow table narrow instead of
+  // stretching two columns across a wide terminal.
+  const auto widths = ColumnWidthsFor(t, caps, visible);
+  const std::size_t natural = TotalRenderedWidth(widths);
+  const int screen_w = static_cast<int>(std::min(budget, natural));
   // extend_beyond_screen: a table's height is its content, not the
   // terminal's — FTXUI otherwise clamps to the tty size (80x24 when
   // piped), silently dropping rows past the fold; scripted
   // `show commits | grep` was losing history.
   auto screen = Screen::Create(
-      Dimension::Fit(element, /*extend_beyond_screen=*/true),
+      Dimension::Fixed(screen_w),
       Dimension::Fit(element, /*extend_beyond_screen=*/true));
   Render(screen, element);
   out << screen.ToString() << '\n';
+
+  // Say when the reader is not seeing everything. A description that
+  // loses its tail is ordinary and needs no announcement, but a
+  // terminal too narrow for the identifying columns cuts a MAC or an
+  // address mid-value, and a half-printed identifier is worse than no
+  // table at all -- it looks like data.
+  std::size_t rigid_demand = 0;
+  {
+    const auto widths_all = ColumnWidthsFor(t, caps, visible);
+    for (std::size_t i = 0; i + 1 < visible.size(); ++i) {
+      rigid_demand += widths_all[i] + 2;
+    }
+    if (!visible.empty()) rigid_demand += visible.size() - 1;
+  }
+  const bool columns_clipped = rigid_demand + 2 > budget;
+  const std::size_t dropped = t.columns.size() - visible.size();
+  if (columns_clipped || dropped > 0) {
+    out << "  note: ";
+    if (columns_clipped) {
+      out << "terminal too narrow — values are clipped";
+      if (dropped > 0) out << "; ";
+    }
+    if (dropped > 0) {
+      out << dropped << " column(s) hidden";
+    }
+    out << ". Widen the terminal or use --format json.\n";
+  }
 }
 
 }  // namespace
