@@ -52,6 +52,14 @@ auto MakeTunnelsTable() -> Table {
   return t;
 }
 
+// A unicode terminal with colour switched off: what a pipe or
+// `--color never` gets on a UTF-8 locale.
+auto PipedUnicodeCaps(std::uint16_t width) -> TerminalCaps {
+  TerminalCaps c = PlainCaps(width);
+  c.unicode = true;
+  return c;
+}
+
 }  // namespace
 
 TEST(TableRender, PlainWideIncludesAllHeaders) {
@@ -126,6 +134,36 @@ TEST(TableRender, NoUnicodeWhenPlain) {
   // Plain-mode output must not contain unicode box-drawing chars.
   EXPECT_EQ(s.find("\xe2\x94"), std::string::npos);
   EXPECT_FALSE(s.empty());
+}
+
+TEST(TableRender, PipedOutputHasNoEscapesAndNoCarriageReturns) {
+  // FTXUI emits "\r\n" between rows and SGR for bold headers whatever
+  // the caps say. Neither belongs in a pipe.
+  const Table t = MakeTunnelsTable();
+  for (const auto &caps : {PlainCaps(120), PipedUnicodeCaps(120)}) {
+    std::ostringstream oss;
+    Render(t, oss, caps);
+    const auto s = oss.str();
+    EXPECT_NE(s.find("Tunnel"), std::string::npos) << s;
+    EXPECT_EQ(s.find('\x1b'), std::string::npos) << s;
+    EXPECT_EQ(s.find('\r'), std::string::npos) << s;
+  }
+}
+
+TEST(TableRender, ColourOnStillUsesPlainNewlines) {
+  const Table t = MakeTunnelsTable();
+  std::ostringstream oss;
+  Render(t, oss, ColorCaps(120));
+  EXPECT_EQ(oss.str().find('\r'), std::string::npos);
+  EXPECT_NE(oss.str().find('\x1b'), std::string::npos);
+}
+
+TEST(RenderError, PlainBoxCarriesNoEscapes) {
+  std::ostringstream oss;
+  Renderer r(oss, PipedUnicodeCaps(80));
+  RenderError("e", "m", "h", r);
+  EXPECT_EQ(oss.str().find('\x1b'), std::string::npos) << oss.str();
+  EXPECT_EQ(oss.str().find('\r'), std::string::npos) << oss.str();
 }
 
 }  // namespace einheit::cli::render

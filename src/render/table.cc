@@ -281,6 +281,46 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
   return out;
 }
 
+// What FTXUI hands back is written for a terminal in raw mode: rows
+// joined by "\r\n", and SGR codes for every bold cell whatever the
+// caps say. This is line-oriented output -- a pipe, a pager, a script
+// -- so lines end in "\n", and when colour is off nothing styled
+// survives either: a bold header is still an escape sequence to `grep`.
+auto ScreenText(const ftxui::Screen &screen, const TerminalCaps &caps)
+    -> std::string {
+  const std::string raw = screen.ToString();
+  const bool styled =
+      !caps.force_plain && caps.colors != ColorDepth::None;
+  std::string out;
+  out.reserve(raw.size());
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    const char c = raw[i];
+    if (c == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+    if (!styled && c == '\x1b' && i + 1 < raw.size()) {
+      if (raw[i + 1] == '[') {
+        // CSI: parameters, then one final byte in 0x40..0x7e.
+        std::size_t j = i + 2;
+        while (j < raw.size() && (raw[j] < 0x40 || raw[j] > 0x7e)) ++j;
+        i = j;
+        continue;
+      }
+      if (raw[i + 1] == ']') {
+        // OSC (hyperlinks): runs to BEL or to ST, which is ESC '\'.
+        std::size_t j = i + 2;
+        while (j < raw.size() && raw[j] != '\a' &&
+               !(raw[j] == '\x1b' && j + 1 < raw.size() &&
+                 raw[j + 1] == '\\')) {
+          ++j;
+        }
+        i = (j < raw.size() && raw[j] == '\x1b') ? j + 1 : j;
+        continue;
+      }
+    }
+    out += c;
+  }
+  return out;
+}
+
 auto RenderViaFtxui(const Table &t, std::ostream &out,
                     const TerminalCaps &caps, const Theme &theme)
     -> void {
@@ -316,7 +356,7 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
       Dimension::Fixed(screen_w),
       Dimension::Fit(element, /*extend_beyond_screen=*/true));
   Render(screen, element);
-  out << screen.ToString() << '\n';
+  out << ScreenText(screen, caps) << '\n';
 
   // Say when the reader is not seeing everything. A description that
   // loses its tail is ordinary and needs no announcement, but a
@@ -517,7 +557,7 @@ auto RenderError(const std::string &code, const std::string &message,
       Dimension::Fit(framed, /*extend_beyond_screen=*/true),
       Dimension::Fit(framed, /*extend_beyond_screen=*/true));
   Render(screen, framed);
-  renderer.Out() << screen.ToString() << '\n';
+  renderer.Out() << ScreenText(screen, caps) << '\n';
 }
 
 auto RenderFormatted(const Table &t, Renderer &renderer) -> void {
