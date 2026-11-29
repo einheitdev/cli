@@ -26,6 +26,10 @@ project(einheit-cli
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# Nothing here is a C++20 module. With the scan on, Ninja runs
+# clang-scan-deps over every source, and a toolchain without that tool
+# (Debian's clang package does not ship it) fails before compiling.
+set(CMAKE_CXX_SCAN_FOR_MODULES OFF)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(NOT CMAKE_BUILD_PARALLEL_LEVEL)

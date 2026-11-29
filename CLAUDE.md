@@ -48,6 +48,11 @@ GoogleTest.
   - `render/terminal_caps.h`, `render/table.h` — semantic cells
   - `schema.h`, `command_tree.h`, `adapter.h` — schema / dispatch
   - `shell.h`, `history.h`, `aliases.h`, `auth.h`, `audit.h`
+  - `history.h` — the per-user journal: durable append, the commit join, redaction at capture. `redact.h` decides what is secret; `history_explorer.h` is the full-screen browser over it (pure model + a thin FTXUI drawing).
+  - `confd/commit_reply.h` — the ONE place that knows how a commit id travels on the wire, writer and reader together
+  - `confd/configure_reply.h` — the same for a `configure` reply: the session id is the FIRST LINE, and a takeover's displaced holder / stash name travel on the lines after it
+  - `confd/edit_lock.h` — the durable configure-mode lock. Liveness is asked of the CLIENT (pid + start ticks + host), three-valued, because a daemon-hosted confd's own pid is alive by definition. Design note: `docs/EDIT_LOCK.md`
+  - `editor.h` — which editor an operator gets. Per-user preference at `~/.einheit/editor.yaml`, beside `theme.yaml`/`aliases.yaml`; every list it produces is probed, never shipped
   - `error.h` — `Error<E>` template paired with `std::expected`
 - `src/` — implementations mirror headers
 - `adapters/example/` — copy/paste template for product adapters
@@ -82,6 +87,9 @@ GoogleTest.
   fake-daemon fixture tests for end-to-end CLI/daemon flows.
 - Use `--color=never --width=80 --ascii` for deterministic golden
   files.
+- **Terminal behaviour needs a terminal.** `tests/pty/ptycli.py` runs a real binary on a pseudo-terminal; `tests/pty/suite_history.py` covers Ctrl-R, the prefix-filtered arrows, the completion menu and the full-screen explorer, and runs under `ctest` as `PtyHistory`. Products point the same driver at their own binary (see `f/tests/pty/suite_shell.py`). Anything a unit test can reach it should reach; everything else went untested until this existed.
+- `tests/pty/suite_edit_lock.py` (ctest `PtyEditLock`) covers the edit lock's central claim, which is about what happens when a session's PROCESS goes away — a real shell is killed with SIGKILL and the next `configure` has to get the box back without anyone losing work. `f/tests/pty/suite_editor.py` (ctest `PtyEditor`) is the product half: an editor that takes the terminal, a first-use prompt, validate-on-save, and a lock inspected from a second process while the first is blocked inside the editor.
+- `tests/pty/vacuity_history.py` is the mutation sweep for that surface: it plants each defect the design argues against, rebuilds, and requires the named test to go RED. Three-valued (discriminating / vacuous / unrunnable).
 
 ## Build anti-patterns
 

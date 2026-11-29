@@ -47,6 +47,7 @@ auto FillCommon(Node &out, const YAML::Node &y) -> void {
   if (y["help"]) out.help = y["help"].as<std::string>();
   if (y["example"]) out.example = y["example"].as<std::string>();
   if (y["required"]) out.required = y["required"].as<bool>();
+  if (y["secret"]) out.secret = y["secret"].as<bool>();
   if (y["default"]) {
     out.default_value = y["default"].as<std::string>();
   }
@@ -315,6 +316,11 @@ auto LoadSchemaFromString(std::string_view yaml_text)
 
 auto HasPath(const Schema &schema, const std::string &path) -> bool {
   return Resolve(schema, path) != nullptr;
+}
+
+auto IsSecretPath(const Schema &schema, const std::string &path) -> bool {
+  const Node *n = Resolve(schema, path);
+  return n != nullptr && n->secret;
 }
 
 auto ValidatePath(const Schema &schema, const std::string &path,

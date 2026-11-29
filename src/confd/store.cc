@@ -54,6 +54,17 @@ auto ParseI64(const std::string &s) -> std::optional<std::int64_t> {
   return neg ? -static_cast<std::int64_t>(*v) : static_cast<std::int64_t>(*v);
 }
 
+// Collapse anything that would end a line. A tag whose value runs to
+// the end of the line cannot carry a newline, and a detail sentence
+// that did would silently become an unknown tag on the next load —
+// state that vanished rather than state that failed to parse.
+auto OneLine(std::string s) -> std::string {
+  for (auto &c : s) {
+    if (c == '\n' || c == '\r') c = ' ';
+  }
+  return s;
+}
+
 }  // namespace
 
 auto LoadState(const std::string &dir)
@@ -104,6 +115,26 @@ auto LoadState(const std::string &dir)
       state.pending.rollback_to = *rbv;
       state.pending.deadline_epoch_ms = *dlv;
       state.pending.pending_commit = *pcv;
+    } else if (tag == "HCHECK") {
+      // Its own tag rather than more fields on PENDING: the check is
+      // free text with spaces in it, and PENDING's four fields are
+      // read positionally by every state file already on a box.
+      std::string value;
+      std::getline(iss, value);
+      if (!value.empty() && value[0] == ' ') value.erase(0, 1);
+      state.pending.check = value;
+    } else if (tag == "HSTATE") {
+      std::string word, runs;
+      iss >> word >> runs;
+      state.pending.check_state = word;
+      if (auto v = ParseU64(runs)) {
+        state.pending.check_runs = static_cast<int>(*v);
+      }
+    } else if (tag == "HDETAIL") {
+      std::string value;
+      std::getline(iss, value);
+      if (!value.empty() && value[0] == ' ') value.erase(0, 1);
+      state.pending.check_detail = value;
     } else if (tag == "RUN") {
       std::string key;
       iss >> key;
@@ -156,6 +187,18 @@ auto SaveState(const std::string &dir, const PersistentState &state)
                       state.pending.rollback_to,
                       state.pending.deadline_epoch_ms,
                       state.pending.pending_commit);
+  if (!state.pending.check.empty()) {
+    body += std::format("HCHECK {}\n", OneLine(state.pending.check));
+    body += std::format("HSTATE {} {}\n",
+                        state.pending.check_state.empty()
+                            ? std::string("not_run")
+                            : OneLine(state.pending.check_state),
+                        state.pending.check_runs);
+    if (!state.pending.check_detail.empty()) {
+      body += std::format("HDETAIL {}\n",
+                          OneLine(state.pending.check_detail));
+    }
+  }
   for (const auto &[k, v] : state.running) {
     body += std::format("RUN {} {}\n", k, v);
   }

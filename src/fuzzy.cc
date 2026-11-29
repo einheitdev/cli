@@ -30,7 +30,13 @@ auto Distance(const std::string &a, const std::string &b)
   if (na == 0) return nb;
   if (nb == 0) return na;
 
-  // Two-row rolling DP. Index i = position in `a`, j = in `b`.
+  // Damerau-Levenshtein: a transposition costs ONE edit, not two.
+  // Plain Levenshtein scored `shwo` against `show` as 2, which is
+  // over the threshold for a four-letter word, so the commonest typo
+  // there is -- two fingers landing out of order -- produced no
+  // suggestion at all. Three rows instead of two, because the
+  // transposition case reaches back two positions.
+  std::vector<std::size_t> prev2(nb + 1, 0);
   std::vector<std::size_t> prev(nb + 1);
   std::vector<std::size_t> cur(nb + 1);
   for (std::size_t j = 0; j <= nb; ++j) prev[j] = j;
@@ -39,12 +45,18 @@ auto Distance(const std::string &a, const std::string &b)
     cur[0] = i;
     for (std::size_t j = 1; j <= nb; ++j) {
       const std::size_t cost = (a[i - 1] == b[j - 1]) ? 0 : 1;
-      cur[j] = std::min({
+      std::size_t best = std::min({
           cur[j - 1] + 1,        // insertion
           prev[j] + 1,           // deletion
           prev[j - 1] + cost,    // substitution
       });
+      if (i > 1 && j > 1 && a[i - 1] == b[j - 2] &&
+          a[i - 2] == b[j - 1]) {
+        best = std::min(best, prev2[j - 2] + 1);  // transposition
+      }
+      cur[j] = best;
     }
+    std::swap(prev2, prev);
     std::swap(prev, cur);
   }
   return prev[nb];

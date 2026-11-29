@@ -73,4 +73,35 @@ TEST(Fuzzy, TypedPrefixPicksLongerWordPastThreshold) {
   EXPECT_EQ(s.front(), "configure");
 }
 
+TEST(Fuzzy, TranspositionCostsOneEdit) {
+  // Two fingers landing out of order is the commonest typo there is,
+  // and plain Levenshtein charges it two edits -- over the threshold
+  // for a four-letter word. That silenced the suggestion for exactly
+  // the shortest, most-typed verbs: show, help, set, no.
+  EXPECT_EQ(Distance("shwo", "show"), 1u);
+  EXPECT_EQ(Distance("hlep", "help"), 1u);
+  EXPECT_EQ(Distance("sohw", "show"), 1u);
+}
+
+TEST(Fuzzy, ShortTransposedVerbsStillGetASuggestion) {
+  const std::vector<std::string> vocab{"show", "set", "help", "no",
+                                       "commit", "configure"};
+  for (const auto* typo : {"shwo", "sohw"}) {
+    auto s = Suggest(typo, vocab);
+    ASSERT_FALSE(s.empty()) << typo;
+    EXPECT_EQ(s.front(), "show") << typo;
+  }
+  auto h = Suggest("hlep", vocab);
+  ASSERT_FALSE(h.empty());
+  EXPECT_EQ(h.front(), "help");
+}
+
+TEST(Fuzzy, TranspositionDoesNotMakeEverythingLookClose) {
+  // One transposition, not a free pass: a word that is genuinely
+  // distant must still be rejected, or every typo would suggest the
+  // shortest verb in the tree.
+  const std::vector<std::string> vocab{"show", "rollback"};
+  EXPECT_TRUE(Suggest("zzzz", vocab).empty());
+}
+
 }  // namespace einheit::cli::fuzzy

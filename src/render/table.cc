@@ -25,6 +25,7 @@
 #include <ftxui/dom/table.hpp>
 #include <ftxui/screen/color.hpp>
 #include <ftxui/screen/screen.hpp>
+#include <ftxui/screen/terminal.hpp>
 
 namespace einheit::cli::render {
 namespace {
@@ -146,17 +147,90 @@ auto AlignedElement(const std::string &text, Align align)
 
 auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
                      const Theme &theme,
-                     const std::vector<std::size_t> &visible)
+                     const std::vector<std::size_t> &visible,
+                     std::size_t budget)
     -> ftxui::Element {
   using namespace ftxui;
   std::vector<std::vector<Element>> grid;
 
+  // Pin every column but the last to the width its content needs.
+  // FTXUI treats all of them as flexible -- each cell carries a
+  // `filler()` so it can align -- and when the natural width exceeds
+  // the terminal it shrinks them ALL in proportion. That cut
+  // `apply system confirmed` down to `apply syste` to make room for a
+  // sentence-long description, which is backwards: the command is the
+  // part the reader needs whole and the description is the part that
+  // can lose its tail. The last column absorbs the remainder, the way
+  // `gh` and `kubectl` lay a table out.
+  //
+  // The constraint goes on the cell elements rather than through
+  // `Table::SelectColumn`, which indexes FTXUI's internal grid --
+  // separators included -- so decorating "column 0" there widened a
+  // padding column and indented the whole table instead.
+  //
+  // `size(WIDTH, EQUAL, n)` is not enough on its own: a parent whose
+  // children demand more than the terminal shrinks them all anyway,
+  // EQUAL included. The column has to stop being flexible at all, so
+  // for pinned columns the text is padded here and the `filler()` is
+  // left out. Only the last column keeps one, and it is the only one
+  // that can lose its tail.
+  const auto content = ColumnWidthsFor(t, caps, visible);
+  // What the flexible last column may occupy. Everything else is
+  // rigid, so the remainder is arithmetic rather than negotiation --
+  // and handing FTXUI a row that already fits is the only way to stop
+  // it shrinking the rigid columns too. `size(WIDTH, EQUAL)` does not
+  // survive an over-budget parent; nothing does.
+  std::size_t fixed = 0;
+  for (std::size_t n = 0; n + 1 < visible.size(); ++n) {
+    fixed += content[n] + 2;
+  }
+  const std::size_t seps = visible.empty() ? 0 : visible.size() - 1;
+  const std::size_t last_avail =
+      (budget > fixed + seps + 2) ? budget - fixed - seps - 2 : 8;
+
+  const auto clip = [&](const std::string &txt) -> std::string {
+    if (txt.size() <= last_avail) return txt;
+    // Say that something was cut. A description that simply stops
+    // reads as a description that ended.
+    const std::string mark = caps.unicode ? "\u2026" : "...";
+    const std::size_t keep =
+        last_avail > mark.size() ? last_avail - mark.size() : 0;
+    return txt.substr(0, keep) + mark;
+  };
+
+  const auto rigid = [&](const std::string &txt, Align align,
+                         std::size_t i) -> Element {
+    const std::size_t w = content[i];
+    const std::size_t pad = w > txt.size() ? w - txt.size() : 0;
+    std::string body;
+    switch (align) {
+      case Align::Right:
+        body = " " + std::string(pad, ' ') + txt + " ";
+        break;
+      case Align::Center: {
+        const std::size_t left = pad / 2;
+        body = " " + std::string(left, ' ') + txt +
+               std::string(pad - left, ' ') + " ";
+        break;
+      }
+      case Align::Left:
+      default:
+        body = " " + txt + std::string(pad, ' ') + " ";
+        break;
+    }
+    return ftxui::text(body);
+  };
+
   // Header row — emphasis colour + bold.
   std::vector<Element> header;
   header.reserve(visible.size());
-  for (auto i : visible) {
-    Element h = AlignedElement(t.columns[i].header,
-                               t.columns[i].align) |
+  for (std::size_t n = 0; n < visible.size(); ++n) {
+    const auto i = visible[n];
+    const bool last = (n + 1 == visible.size());
+    Element h = (last ? AlignedElement(clip(t.columns[i].header),
+                                       t.columns[i].align)
+                      : rigid(t.columns[i].header,
+                              t.columns[i].align, n)) |
                 bold;
     if (!caps.force_plain && caps.colors != ColorDepth::None) {
       h = h | color(theme.emphasis);
@@ -169,12 +243,15 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
   for (const auto &row : t.rows) {
     std::vector<Element> ftx_row;
     ftx_row.reserve(visible.size());
-    for (auto i : visible) {
+    for (std::size_t n = 0; n < visible.size(); ++n) {
+      const auto i = visible[n];
+      const bool last = (n + 1 == visible.size());
       const Cell cell = (i < row.size()) ? row[i] : Cell{};
       const auto &col = t.columns[i];
       const Align align = cell.align.value_or(col.align);
       const auto display = DisplayText(cell, caps);
-      Element e = AlignedElement(display, align);
+      Element e = last ? AlignedElement(clip(display), align)
+                       : rigid(display, align, n);
       if (!caps.force_plain &&
           caps.colors != ColorDepth::None &&
           cell.semantic != Semantic::Default) {
@@ -187,6 +264,7 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
   }
 
   ftxui::Table ftx(grid);
+
   const auto line_style = caps.unicode ? LIGHT : EMPTY;
   // No outer frame — feels lighter, especially on small tables.
   // Keep only the inter-column verticals and a rule under the
@@ -204,6 +282,68 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
   return out;
 }
 
+// What FTXUI hands back is written for a terminal in raw mode: rows
+// joined by "\r\n", and SGR codes for every bold cell whatever the
+// caps say. This is line-oriented output -- a pipe, a pager, a script
+// -- so lines end in "\n", and when colour is off nothing styled
+// survives either: a bold header is still an escape sequence to `grep`.
+auto ScreenText(const ftxui::Screen &screen, const TerminalCaps &caps)
+    -> std::string {
+  const std::string raw = screen.ToString();
+  const bool styled =
+      !caps.force_plain && caps.colors != ColorDepth::None;
+  std::string out;
+  out.reserve(raw.size());
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    const char c = raw[i];
+    if (c == '\r' && i + 1 < raw.size() && raw[i + 1] == '\n') continue;
+    if (!styled && c == '\x1b' && i + 1 < raw.size()) {
+      if (raw[i + 1] == '[') {
+        // CSI: parameters, then one final byte in 0x40..0x7e.
+        std::size_t j = i + 2;
+        while (j < raw.size() && (raw[j] < 0x40 || raw[j] > 0x7e)) ++j;
+        i = j;
+        continue;
+      }
+      if (raw[i + 1] == ']') {
+        // OSC (hyperlinks): runs to BEL or to ST, which is ESC '\'.
+        std::size_t j = i + 2;
+        while (j < raw.size() && raw[j] != '\a' &&
+               !(raw[j] == '\x1b' && j + 1 < raw.size() &&
+                 raw[j + 1] == '\\')) {
+          ++j;
+        }
+        i = (j < raw.size() && raw[j] == '\x1b') ? j + 1 : j;
+        continue;
+      }
+    }
+    out += c;
+  }
+  return out;
+}
+
+// Display columns of a UTF-8 string, counted as code points. Close
+// enough for the prose in an error box, which is what it measures.
+auto Columns(const std::string &s) -> std::size_t {
+  std::size_t n = 0;
+  for (const char c : s) {
+    if ((static_cast<unsigned char>(c) & 0xc0) != 0x80) ++n;
+  }
+  return n;
+}
+
+// Byte offset just past the first `cols` code points of `s`.
+auto PrefixBytes(const std::string &s, std::size_t cols) -> std::size_t {
+  std::size_t seen = 0;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if ((static_cast<unsigned char>(s[i]) & 0xc0) != 0x80) {
+      if (seen == cols) return i;
+      ++seen;
+    }
+  }
+  return s.size();
+}
+
 auto RenderViaFtxui(const Table &t, std::ostream &out,
                     const TerminalCaps &caps, const Theme &theme)
     -> void {
@@ -213,16 +353,58 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
   const std::size_t budget = caps.width > 0 ? caps.width : 80;
   auto visible = ChooseVisible(t, caps, budget);
 
-  auto element = BuildFtxuiTable(t, caps, theme, visible);
+  auto element = BuildFtxuiTable(t, caps, theme, visible, budget);
+
+  // Size the screen ourselves rather than asking FTXUI to fit it.
+  // Every cell carries a `filler()` so it can align, which makes the
+  // table flexible in x -- and a flexible element has no natural
+  // width for `Dimension::Fit` to find, so FTXUI resolved it against
+  // the REAL terminal (80 columns when piped) and clipped the rest.
+  // `caps.width` was only ever consulted to decide which columns
+  // survive, never to decide how wide the result could be, so
+  // `--width 200` and a caps.width of 100 in the tests both rendered
+  // at 80 and cut `command` to `comman`.
+  //
+  // The natural width is already computed for the drop heuristic.
+  // Capping it at the budget keeps a narrow table narrow instead of
+  // stretching two columns across a wide terminal.
+  const auto widths = ColumnWidthsFor(t, caps, visible);
+  const std::size_t natural = TotalRenderedWidth(widths);
+  const int screen_w = static_cast<int>(std::min(budget, natural));
   // extend_beyond_screen: a table's height is its content, not the
   // terminal's — FTXUI otherwise clamps to the tty size (80x24 when
   // piped), silently dropping rows past the fold; scripted
   // `show commits | grep` was losing history.
   auto screen = Screen::Create(
-      Dimension::Fit(element, /*extend_beyond_screen=*/true),
+      Dimension::Fixed(screen_w),
       Dimension::Fit(element, /*extend_beyond_screen=*/true));
   Render(screen, element);
-  out << screen.ToString() << '\n';
+  out << ScreenText(screen, caps) << '\n';
+
+  // Say when the reader is not seeing everything: whenever what is
+  // left still needs more columns than it was given, and so some cell
+  // was cut. That includes the last, flexible column. A type cut to
+  // `enum {tra…` reads as a complete if odd value, and a stranger has
+  // no way to know otherwise, so any truncation the reader cannot see
+  // is announced rather than only a cut identifier.
+  const bool columns_clipped =
+      TotalRenderedWidth(ColumnWidthsFor(t, caps, visible)) > budget;
+  const std::size_t dropped = t.columns.size() - visible.size();
+  if (columns_clipped || dropped > 0) {
+    std::string note = "note: ";
+    if (columns_clipped) {
+      note += "terminal too narrow — values are clipped";
+      if (dropped > 0) note += "; ";
+    }
+    if (dropped > 0) {
+      note += std::format("{} column(s) hidden", dropped);
+    }
+    note += ". Widen the terminal or use --format json.";
+    // Wrapped to the same budget as the table: a one-line apology
+    // twice as wide as the terminal it apologises to is clipped too.
+    const std::size_t note_w = budget > 4 ? budget - 2 : 2;
+    for (const auto &l : WrapText(note, note_w)) out << "  " << l << '\n';
+  }
 }
 
 }  // namespace
@@ -348,11 +530,98 @@ auto RenderSet(const Table &t, std::ostream &out) -> void {
 
 }  // namespace
 
+auto WrapText(const std::string &text, std::size_t width)
+    -> std::vector<std::string> {
+  if (width == 0) width = 1;
+  std::vector<std::string> lines;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t nl = text.find('\n', start);
+    const std::string para = text.substr(
+        start, nl == std::string::npos ? std::string::npos : nl - start);
+    std::string line;
+    std::size_t line_cols = 0;
+    std::size_t pos = 0;
+    while (pos < para.size()) {
+      const std::size_t sp = para.find(' ', pos);
+      std::string word =
+          para.substr(pos, sp == std::string::npos ? std::string::npos
+                                                   : sp - pos);
+      pos = sp == std::string::npos ? para.size() : sp + 1;
+      if (word.empty()) continue;
+      std::size_t word_cols = Columns(word);
+      if (line_cols > 0 && line_cols + 1 + word_cols > width) {
+        lines.push_back(std::move(line));
+        line.clear();
+        line_cols = 0;
+      }
+      // A word wider than the line on its own -- a path, a URL -- is
+      // split rather than allowed to run off the edge.
+      while (word_cols > width) {
+        const std::size_t room = line_cols > 0 ? 0 : width;
+        if (room == 0) {
+          lines.push_back(std::move(line));
+          line.clear();
+          line_cols = 0;
+          continue;
+        }
+        const std::size_t cut = PrefixBytes(word, room);
+        lines.push_back(word.substr(0, cut));
+        word.erase(0, cut);
+        word_cols -= room;
+      }
+      if (line_cols > 0) {
+        line += ' ';
+        ++line_cols;
+      }
+      line += word;
+      line_cols += word_cols;
+    }
+    lines.push_back(std::move(line));
+    if (nl == std::string::npos) break;
+    start = nl + 1;
+  }
+  return lines;
+}
+
 auto ClearScreen(std::ostream &out, const TerminalCaps &caps)
     -> void {
   if (caps.force_plain || caps.colors == ColorDepth::None) return;
   out << "\x1b[2J\x1b[H";
 }
+
+namespace {
+
+/// Break `text` on word boundaries so nothing longer than `width` is
+/// ever emitted. An error box is the one place where the words that
+/// tell an operator what to do next actually live; the box used to cut
+/// them at the terminal edge, so a long hint arrived as half a
+/// sentence with no sign that the rest existed.
+auto WrapWords(const std::string &text, std::size_t width)
+    -> std::vector<std::string> {
+  if (width < 16) width = 16;
+  std::vector<std::string> lines;
+  std::string line;
+  std::size_t i = 0;
+  while (i <= text.size()) {
+    const auto space = text.find(' ', i);
+    const auto word = text.substr(
+        i, space == std::string::npos ? std::string::npos : space - i);
+    if (!line.empty() && line.size() + 1 + word.size() > width) {
+      lines.push_back(line);
+      line.clear();
+    }
+    if (!line.empty()) line += ' ';
+    line += word;
+    if (space == std::string::npos) break;
+    i = space + 1;
+  }
+  if (!line.empty()) lines.push_back(line);
+  if (lines.empty()) lines.emplace_back();
+  return lines;
+}
+
+}  // namespace
 
 auto RenderError(const std::string &code, const std::string &message,
                  const std::string &hint, Renderer &renderer)
@@ -362,41 +631,69 @@ auto RenderError(const std::string &code, const std::string &message,
   const auto &theme = renderer.GetTheme();
   const bool colorful =
       !caps.force_plain && caps.colors != ColorDepth::None;
+  const std::size_t budget = caps.width > 0 ? caps.width : 80;
+  // Two border columns, two padding columns, and the "hint: " label.
+  const std::size_t text_width = budget > 12 ? budget - 10 : 16;
 
   if (!caps.unicode) {
-    renderer.Out() << std::format("[FAIL] {}: {}\n", code, message);
-    if (!hint.empty()) {
-      renderer.Out() << std::format("       hint: {}\n", hint);
+    for (const auto &l : WrapWords(std::format("{}: {}", code, message),
+                                   text_width)) {
+      renderer.Out() << "[FAIL] " << l << "\n";
+    }
+    for (const auto &l : WrapWords(hint, text_width)) {
+      if (hint.empty()) break;
+      renderer.Out() << "       hint: " << l << "\n";
     }
     return;
   }
 
+  // Wrapped here, to the configured width, rather than left to FTXUI.
+  // `text()` never wraps and a screen fitted to it is clipped at the
+  // real terminal -- 80 columns when piped -- so `--width 220` still
+  // cut a hint mid-word, and the hint is the part that says what to do.
+  // `budget` is the one computed above, for the plain branch too.
+  // Two columns of border either side of the content.
+  const std::size_t inner = budget > 4 ? budget - 2 : 2;
+  const std::string hint_label = "hint: ";
+  const std::size_t hint_indent = Columns(hint_label);
+  const std::size_t hint_width =
+      inner > hint_indent + 1 ? inner - hint_indent : 1;
+
+  const auto message_lines = WrapText(message, inner);
+  const auto hint_lines =
+      hint.empty() ? std::vector<std::string>{} : WrapText(hint, hint_width);
+
+  std::size_t natural = Columns("error  ") + Columns(code);
+  for (const auto &l : message_lines) natural = std::max(natural, Columns(l));
+  for (const auto &l : hint_lines) {
+    natural = std::max(natural, hint_indent + Columns(l));
+  }
+
+  const auto bad = colorful ? color(theme.bad) : nothing;
+  const auto warn = colorful ? color(theme.warn) : nothing;
   std::vector<Element> lines;
   lines.push_back(hbox({
-      text("error  ") | bold |
-          (colorful ? color(theme.bad) : nothing),
+      text("error  ") | bold | bad,
       text(code) | bold,
   }));
-  lines.push_back(text(message) |
-                  (colorful ? color(theme.bad) : nothing));
-  if (!hint.empty()) {
+  for (const auto &l : message_lines) lines.push_back(text(l) | bad);
+  if (!hint_lines.empty()) {
     lines.push_back(text(""));
-    lines.push_back(
-        hbox({text("hint: ") | bold |
-                  (colorful ? color(theme.warn) : nothing),
-              text(hint) |
-                  (colorful ? color(theme.warn) : nothing)}));
+    for (std::size_t i = 0; i < hint_lines.size(); ++i) {
+      Element label = i == 0 ? text(hint_label) | bold | warn
+                             : text(std::string(hint_indent, ' '));
+      lines.push_back(hbox({std::move(label), text(hint_lines[i]) | warn}));
+    }
   }
 
   Element body = vbox(std::move(lines));
-  Element framed =
-      body | borderRounded |
-      (colorful ? color(theme.bad) : nothing);
+  Element framed = body | borderRounded | bad;
+  const int screen_w = static_cast<int>(std::min(budget, natural + 2));
   auto screen = Screen::Create(
-      Dimension::Fit(framed, /*extend_beyond_screen=*/true),
+      Dimension::Fixed(screen_w),
       Dimension::Fit(framed, /*extend_beyond_screen=*/true));
   Render(screen, framed);
-  renderer.Out() << screen.ToString() << '\n';
+  renderer.Out() << ScreenText(screen, caps) << '\n';
 }
 
 auto RenderFormatted(const Table &t, Renderer &renderer) -> void {

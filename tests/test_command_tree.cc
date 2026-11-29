@@ -205,4 +205,87 @@ TEST(CommandTree, VariadicStillEnforcesRequiredArguments) {
   EXPECT_EQ(missing.error().code, CommandTreeError::MissingArgument);
 }
 
+TEST(CommandTree, VariadicCommandsKeepTheirTail) {
+  CommandTree tree;
+  CommandSpec c;
+  c.path = "set rule";
+  c.wire_command = "set_rule";
+  c.variadic = true;
+  ArgSpec zone;
+  zone.name = "zone";
+  zone.required = true;
+  ArgSpec action;
+  action.name = "action";
+  action.required = true;
+  c.args = {zone, action};
+  ASSERT_TRUE(Register(tree, c).has_value());
+
+  auto parsed = Parse(tree,
+                      {"set", "rule", "lan", "allow", "tcp", "443",
+                       "from", "10.0.0.0/8"},
+                      RoleGate::AnyAuthenticated);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  ASSERT_EQ(parsed->args.size(), 6u);
+  EXPECT_EQ(parsed->args[0], "lan");
+  EXPECT_EQ(parsed->args[5], "10.0.0.0/8");
+}
+
+// A variadic command still has required arguments.
+TEST(CommandTree, VariadicStillRequiresItsRequiredArguments) {
+  CommandTree tree;
+  CommandSpec c;
+  c.path = "set rule";
+  c.wire_command = "set_rule";
+  c.variadic = true;
+  ArgSpec zone;
+  zone.name = "zone";
+  zone.required = true;
+  ArgSpec action;
+  action.name = "action";
+  action.required = true;
+  c.args = {zone, action};
+  ASSERT_TRUE(Register(tree, c).has_value());
+  auto parsed =
+      Parse(tree, {"set", "rule", "lan"}, RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(parsed.has_value());
+  EXPECT_EQ(parsed.error().code, CommandTreeError::MissingArgument);
+}
+
+// A real verb with a noun nobody registered used to answer "no
+// matching command", which is the least useful thing to say to
+// somebody who has most of the command right. Listing what the verb
+// takes is the answer; suggesting the verb they already typed is not.
+TEST(CommandTree, AKnownVerbListsWhatItTakes) {
+  CommandTree tree;
+  CommandSpec a, b;
+  a.path = "set zone";
+  a.wire_command = "zone_set";
+  b.path = "set address";
+  b.wire_command = "iface_set_address";
+  ASSERT_TRUE(Register(tree, a).has_value());
+  ASSERT_TRUE(Register(tree, b).has_value());
+
+  auto parsed = Parse(tree, {"set", "frobnicate", "7"},
+                      RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(parsed.has_value());
+  const auto &msg = parsed.error().message;
+  EXPECT_NE(msg.find("set address"), std::string::npos) << msg;
+  EXPECT_NE(msg.find("set zone"), std::string::npos) << msg;
+}
+
+// A word that is not a verb has nothing to list under it, and must
+// not borrow another verb's nouns.
+TEST(CommandTree, AnUnknownVerbListsNothing) {
+  CommandTree tree;
+  CommandSpec a;
+  a.path = "show zones";
+  a.wire_command = "show_zones";
+  ASSERT_TRUE(Register(tree, a).has_value());
+  auto parsed =
+      Parse(tree, {"frobnicate", "zones"}, RoleGate::AnyAuthenticated);
+  ASSERT_FALSE(parsed.has_value());
+  EXPECT_EQ(parsed.error().message.find("takes:"), std::string::npos)
+      << parsed.error().message;
+}
+
 }  // namespace einheit::cli

@@ -55,6 +55,33 @@ struct PendingConfirm {
   std::int64_t deadline_epoch_ms = 0;
   /// The commit id that armed the window (the one being confirmed).
   CommitId pending_commit = 0;
+
+  /// The health check armed with this window, in its canonical source
+  /// form ("counter wan_total increasing"). Empty when the only source
+  /// of confirmation is the operator, i.e. a plain `commit confirmed`.
+  ///
+  /// Durable for one reason: after a confd restart the window is still
+  /// counting down and the operator needs to be told what WAS watching
+  /// it — and that nothing is watching it now. See `check_state`.
+  std::string check;
+  /// The last verdict, as `HealthVerdictWord` spells it, plus two
+  /// states that are not verdicts: `not_run` (armed, nothing has come
+  /// back yet) and `abandoned` (the daemon restarted mid-window and
+  /// the check did not survive it).
+  ///
+  /// `abandoned` is deliberately NOT "re-run it on startup". A confd
+  /// that is crash-looping would give the configuration that is
+  /// crashing it a fresh chance to be confirmed on every restart. The
+  /// window stays armed, the deadline stands, and the operator gets a
+  /// sentence saying so.
+  std::string check_state;
+  /// One sentence from the last evaluation. Empty before the first.
+  std::string check_detail;
+  /// How many times the check has been evaluated. A passive-evidence
+  /// probe is re-read for the whole window, so this is usually > 1 and
+  /// an operator reading `runs=1` on a five-minute window knows
+  /// something stopped early.
+  int check_runs = 0;
 };
 
 /// The complete durable state of a runtime.

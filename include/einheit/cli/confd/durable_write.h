@@ -51,6 +51,26 @@ enum class DurableWriteError {
 auto WriteFileDurably(const std::string &path, const std::string &content)
     -> std::expected<void, Error<DurableWriteError>>;
 
+/// Append one record to `path`, atomically and durably: one O_APPEND
+/// write (the kernel makes a single append of no more than PIPE_BUF
+/// indivisible against concurrent appenders, and the seek-then-write
+/// race cannot happen at all), then fsync the file. When the append
+/// creates the file, the containing directory is fsynced too, so the
+/// new directory entry survives power loss along with the bytes.
+///
+/// This is the append-shaped sibling of WriteFileDurably and exists
+/// for the same reason: a journal that a power cut can revert is a
+/// journal that lies about what the operator did. Command history is
+/// the first caller. `record` must not contain a newline — the caller
+/// owns escaping — and the newline terminator is added here so a
+/// partially-written record is always detectable as one missing its
+/// terminator.
+/// @param path Destination file, created if absent.
+/// @param record One line WITHOUT its trailing newline.
+/// @returns void on success, or a DurableWriteError.
+auto AppendLineDurably(const std::string &path, const std::string &record)
+    -> std::expected<void, Error<DurableWriteError>>;
+
 }  // namespace einheit::cli::confd
 
 #endif  // INCLUDE_EINHEIT_CLI_CONFD_DURABLE_WRITE_H_

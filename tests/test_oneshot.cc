@@ -2,16 +2,20 @@
 /// @brief RunOneshot tests against a fake daemon.
 // Copyright (c) 2026 Einheit Networks
 
+#include <iostream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include "einheit/cli/adapter.h"
 #include "einheit/cli/command_tree.h"
 #include "einheit/cli/globals.h"
 #include "einheit/cli/protocol/envelope.h"
+#include "einheit/cli/render/table.h"
 #include "einheit/cli/shell.h"
 #include "einheit/cli/transport/zmq_local.h"
 
@@ -39,7 +43,16 @@ class NoopAdapter : public ProductAdapter {
     return {c};
   }
   auto RenderResponse(const CommandSpec &, const protocol::Response &,
-                      render::Renderer &) const -> void override {}
+                      render::Renderer &renderer) const
+      -> void override {
+    if (!render_table_) return;
+    render::Table t;
+    render::AddColumn(t, "COMPONENT");
+    render::AddColumn(t, "VERSION");
+    render::AddRow(t, {render::Cell{"cli", render::Semantic::Emphasis},
+                       render::Cell{"1.2.3", render::Semantic::Good}});
+    render::RenderFormatted(t, renderer);
+  }
   auto EventTopicsFor(const CommandSpec &) const
       -> std::vector<std::string> override {
     return {};
@@ -47,17 +60,23 @@ class NoopAdapter : public ProductAdapter {
   auto RenderEvent(const std::string &, const protocol::Event &,
                    render::Renderer &) const -> void override {}
 
+  /// Render a small table through the format-aware path, the way a
+  /// product's `show version` does.
+  bool render_table_ = false;
+
  private:
   schema::Schema schema_;
 };
 
 auto BuildShell(const einheit::cli::testing::FakeDaemon &d,
-                RoleGate role = RoleGate::AdminOnly)
+                RoleGate role = RoleGate::AdminOnly,
+                bool render_table = false)
     -> std::pair<Shell, bool> {
   Shell s;
   s.caller.role = role;
   s.caller.user = "test";
   auto adapter = std::make_unique<NoopAdapter>();
+  adapter->render_table_ = render_table;
   if (auto r = RegisterGlobals(s.tree); !r) return {std::move(s), false};
   for (auto &spec : adapter->Commands()) {
     if (auto r = Register(s.tree, std::move(spec)); !r) {
@@ -74,6 +93,40 @@ auto BuildShell(const einheit::cli::testing::FakeDaemon &d,
   s.tx = std::move(*tx);
   s.adapter = std::move(adapter);
   return {std::move(s), true};
+}
+
+// Swap std::cout for a buffer for the lifetime of the object.
+class CoutCapture {
+ public:
+  CoutCapture() : old_(std::cout.rdbuf(buf_.rdbuf())) {}
+  ~CoutCapture() { std::cout.rdbuf(old_); }
+  CoutCapture(const CoutCapture &) = delete;
+  auto operator=(const CoutCapture &) -> CoutCapture & = delete;
+  auto str() const -> std::string { return buf_.str(); }
+
+ private:
+  std::ostringstream buf_;
+  std::streambuf *old_;
+};
+
+auto OkDaemon() -> einheit::cli::testing::FakeDaemon {
+  return einheit::cli::testing::FakeDaemon(
+      [](const protocol::Request &) {
+        protocol::Response r;
+        r.status = protocol::ResponseStatus::Ok;
+        return r;
+      });
+}
+
+// Caps of a one-shot whose stdout is a pipe, as DetectTerminal()
+// reports them.
+auto PipedCaps() -> render::TerminalCaps {
+  render::TerminalCaps caps;
+  caps.is_tty = false;
+  caps.force_plain = true;
+  caps.colors = render::ColorDepth::None;
+  caps.unicode = true;
+  return caps;
 }
 
 }  // namespace
@@ -131,6 +184,111 @@ TEST(RunOneshot, LocalExitHandledInline) {
   EXPECT_TRUE(r->handled_locally);
   EXPECT_TRUE(r->exit_shell);
   EXPECT_FALSE(r->response.has_value());
+}
+
+TEST(RunOneshot, JsonFormatEmitsParseableJson) {
+  // `einheit-f --format json show version` printed a table: one-shot
+  // built its renderer without the session's format.
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.format = render::OutputFormat::Json;
+  s.caps = PipedCaps();
+
+  std::string out;
+  {
+    CoutCapture cap;
+    auto r = RunOneshot(s, {"show", "status"});
+    ASSERT_TRUE(r.has_value()) << r.error().message;
+    out = cap.str();
+  }
+  const auto j = nlohmann::json::parse(out, nullptr, false);
+  ASSERT_FALSE(j.is_discarded()) << out;
+  ASSERT_TRUE(j.is_array()) << out;
+  ASSERT_EQ(j.size(), 1u) << out;
+  EXPECT_EQ(j[0]["COMPONENT"], "cli");
+  EXPECT_EQ(j[0]["VERSION"], "1.2.3");
+}
+
+TEST(RunOneshot, YamlFormatIsHonoured) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.format = render::OutputFormat::Yaml;
+  s.caps = PipedCaps();
+
+  CoutCapture cap;
+  ASSERT_TRUE(RunOneshot(s, {"show", "status"}).has_value());
+  EXPECT_NE(cap.str().find("COMPONENT: "), std::string::npos)
+      << cap.str();
+}
+
+TEST(RunOneshot, PipedTableHasNoEscapesAndNoCarriageReturns) {
+  // A script reading `einheit-f show version | ...` must not be handed
+  // SGR codes or CRLF line endings.
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+
+  CoutCapture cap;
+  ASSERT_TRUE(RunOneshot(s, {"show", "status"}).has_value());
+  const auto out = cap.str();
+  EXPECT_NE(out.find("COMPONENT"), std::string::npos) << out;
+  EXPECT_NE(out.find("1.2.3"), std::string::npos) << out;
+  EXPECT_EQ(out.find('\x1b'), std::string::npos) << out;
+  EXPECT_EQ(out.find('\r'), std::string::npos) << out;
+}
+
+// -- framework-local verbs in a one-shot invocation -------------------
+//
+// These used to fall straight through Dispatch: nothing printed, exit
+// status 0. `einheit-f watch show leases` over SSH — the way an
+// operator away from the box would use it — therefore looked like a
+// network with nothing on it. A one-shot must either do the thing or
+// say it cannot; it may never quietly do neither.
+
+TEST(RunOneshot, InteractiveOnlyVerbsAreRefusedNotIgnored) {
+  einheit::cli::testing::FakeDaemon daemon(
+      [](const protocol::Request &) { return protocol::Response{}; });
+  auto [s, ok] = BuildShell(daemon);
+  ASSERT_TRUE(ok);
+
+  for (const char *verb : {"help", "history", "alias"}) {
+    auto r = RunOneshot(s, {verb});
+    ASSERT_FALSE(r.has_value())
+        << verb << " silently did nothing and reported success";
+    EXPECT_NE(r.error().message.find("interactive"),
+              std::string::npos)
+        << verb << ": " << r.error().message;
+  }
+}
+
+TEST(RunOneshot, WatchWithoutATopicFailsRatherThanHanging) {
+  einheit::cli::testing::FakeDaemon daemon(
+      [](const protocol::Request &) { return protocol::Response{}; });
+  auto [s, ok] = BuildShell(daemon);
+  ASSERT_TRUE(ok);
+
+  // NoopAdapter declares no topics, so the watch has nothing to
+  // subscribe to. The failure must reach the exit status.
+  auto r = RunOneshot(s, {"watch", "show", "status", "1s"});
+  ASSERT_FALSE(r.has_value());
+  EXPECT_NE(r.error().message.find("no topics"), std::string::npos)
+      << r.error().message;
+}
+
+TEST(RunOneshot, WatchNamesTheCommandItCannotFind) {
+  einheit::cli::testing::FakeDaemon daemon(
+      [](const protocol::Request &) { return protocol::Response{}; });
+  auto [s, ok] = BuildShell(daemon);
+  ASSERT_TRUE(ok);
+
+  auto r = RunOneshot(s, {"watch", "show", "nonsense"});
+  ASSERT_FALSE(r.has_value());
+  EXPECT_NE(r.error().message.find("show nonsense"),
+            std::string::npos)
+      << r.error().message;
 }
 
 }  // namespace einheit::cli::shell

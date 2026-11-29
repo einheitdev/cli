@@ -5,9 +5,12 @@
 /// semantics, column-drop behaviour — rather than exact strings.
 // Copyright (c) 2026 Einheit Networks
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -51,6 +54,57 @@ auto MakeTunnelsTable() -> Table {
              Cell{"200/100"}});
   return t;
 }
+
+// A unicode terminal with colour switched off: what a pipe or
+// `--color never` gets on a UTF-8 locale.
+auto PipedUnicodeCaps(std::uint16_t width) -> TerminalCaps {
+  TerminalCaps c = PlainCaps(width);
+  c.unicode = true;
+  return c;
+}
+
+// The text of every line, with the box border characters and the
+// surrounding padding removed, joined by single spaces. Lets a test
+// ask whether a wrapped sentence survived whole.
+auto Unboxed(const std::string &s) -> std::string {
+  std::string out;
+  std::istringstream in(s);
+  std::string line;
+  while (std::getline(in, line)) {
+    for (const char *glyph : {"\u2502", "\u256d", "\u256e", "\u2570",
+                              "\u256f", "\u2500"}) {
+      for (auto p = line.find(glyph); p != std::string::npos;
+           p = line.find(glyph)) {
+        line.erase(p, std::string(glyph).size());
+      }
+    }
+    const auto b = line.find_first_not_of(' ');
+    if (b == std::string::npos) continue;
+    const auto e = line.find_last_not_of(' ');
+    if (!out.empty()) out += ' ';
+    out += line.substr(b, e - b + 1);
+  }
+  return out;
+}
+
+auto MaxLineColumns(const std::string &s) -> std::size_t {
+  std::size_t best = 0;
+  std::istringstream in(s);
+  std::string line;
+  while (std::getline(in, line)) {
+    std::size_t n = 0;
+    for (const char c : line) {
+      if ((static_cast<unsigned char>(c) & 0xc0) != 0x80) ++n;
+    }
+    best = std::max(best, n);
+  }
+  return best;
+}
+
+const char kLongHint[] =
+    "this interface has no hardware address yet; bring the link up "
+    "with `set interfaces eth1 enable true`, commit, and run "
+    "`show interfaces` again once the carrier is detected";
 
 }  // namespace
 
@@ -126,6 +180,231 @@ TEST(TableRender, NoUnicodeWhenPlain) {
   // Plain-mode output must not contain unicode box-drawing chars.
   EXPECT_EQ(s.find("\xe2\x94"), std::string::npos);
   EXPECT_FALSE(s.empty());
+}
+
+TEST(TableRender, PipedOutputHasNoEscapesAndNoCarriageReturns) {
+  // FTXUI emits "\r\n" between rows and SGR for bold headers whatever
+  // the caps say. Neither belongs in a pipe.
+  const Table t = MakeTunnelsTable();
+  for (const auto &caps : {PlainCaps(120), PipedUnicodeCaps(120)}) {
+    std::ostringstream oss;
+    Render(t, oss, caps);
+    const auto s = oss.str();
+    EXPECT_NE(s.find("Tunnel"), std::string::npos) << s;
+    EXPECT_EQ(s.find('\x1b'), std::string::npos) << s;
+    EXPECT_EQ(s.find('\r'), std::string::npos) << s;
+  }
+}
+
+TEST(TableRender, ColourOnStillUsesPlainNewlines) {
+  const Table t = MakeTunnelsTable();
+  std::ostringstream oss;
+  Render(t, oss, ColorCaps(120));
+  EXPECT_EQ(oss.str().find('\r'), std::string::npos);
+  EXPECT_NE(oss.str().find('\x1b'), std::string::npos);
+}
+
+// ── WrapText ────────────────────────────────────────────────────
+
+TEST(WrapText, BreaksOnSpacesWithinTheWidth) {
+  const auto lines = WrapText("the quick brown fox jumps", 10);
+  const std::vector<std::string> want = {"the quick", "brown fox",
+                                         "jumps"};
+  EXPECT_EQ(lines, want);
+}
+
+TEST(WrapText, SplitsAWordWiderThanTheLine) {
+  const auto lines = WrapText("see /var/lib/einheit/state", 8);
+  const std::vector<std::string> want = {"see", "/var/lib", "/einheit",
+                                         "/state"};
+  EXPECT_EQ(lines, want);
+}
+
+TEST(WrapText, KeepsEmbeddedNewlinesAndCountsCodePoints) {
+  // The em dash is three bytes and one column.
+  const auto lines = WrapText("a \u2014 b\nc", 5);
+  const std::vector<std::string> want = {"a \u2014 b", "c"};
+  EXPECT_EQ(lines, want);
+}
+
+TEST(WrapText, EmptyIsOneEmptyLine) {
+  EXPECT_EQ(WrapText("", 10), std::vector<std::string>{""});
+}
+
+// ── RenderError ─────────────────────────────────────────────────
+
+TEST(RenderError, LongHintAppearsInFullAtDefaultWidth) {
+  // The hint was cut at the 80th column: `...has no hardware ad│`.
+  std::ostringstream oss;
+  Renderer r(oss, PipedUnicodeCaps(80));
+  RenderError("no_hwaddr", "eth1 cannot be shown", kLongHint, r);
+  const auto s = oss.str();
+  EXPECT_NE(Unboxed(s).find(kLongHint), std::string::npos) << s;
+  EXPECT_LE(MaxLineColumns(s), 80u) << s;
+}
+
+TEST(RenderError, LongMessageWrapsToANarrowWidth) {
+  const std::string msg(
+      "the candidate configuration references interface eth7, which "
+      "this box does not have");
+  std::ostringstream oss;
+  Renderer r(oss, PipedUnicodeCaps(40));
+  RenderError("bad_ref", msg, "", r);
+  const auto s = oss.str();
+  EXPECT_NE(Unboxed(s).find(msg), std::string::npos) << s;
+  EXPECT_LE(MaxLineColumns(s), 40u) << s;
+  EXPECT_EQ(s.find("hint:"), std::string::npos) << s;
+}
+
+TEST(RenderError, RespectsAWideConfiguredWidth) {
+  // `--width 220`: the whole hint fits on one line, so it gets one.
+  std::ostringstream oss;
+  Renderer r(oss, PipedUnicodeCaps(220));
+  RenderError("no_hwaddr", "eth1 cannot be shown", kLongHint, r);
+  const auto s = oss.str();
+  EXPECT_NE(s.find(std::string("hint: ") + kLongHint), std::string::npos)
+      << s;
+  EXPECT_LE(MaxLineColumns(s), 220u) << s;
+}
+
+TEST(RenderError, PlainBoxCarriesNoEscapes) {
+  std::ostringstream oss;
+  Renderer r(oss, PipedUnicodeCaps(80));
+  RenderError("e", "m", "h", r);
+  EXPECT_EQ(oss.str().find('\x1b'), std::string::npos) << oss.str();
+  EXPECT_EQ(oss.str().find('\r'), std::string::npos) << oss.str();
+}
+
+// -- width honesty ----------------------------------------------------
+//
+// FTXUI's `Dimension::Fit(element, extend_beyond_screen)` only lifts
+// the *height* clamp; the width was always capped at the real
+// terminal, which falls back to 80 columns whenever stdout is not a
+// tty. So a redirected or piped table was cut mid-cell — and a MAC
+// address clipped to sixteen characters still looks like a MAC
+// address. Two properties hold that shut: the caller's width is the
+// width, and when even that is not enough, the clipping is announced.
+
+auto WideTable() -> Table {
+  Table t;
+  AddColumn(t, "MAC", Align::Left, Priority::High);
+  AddColumn(t, "ADDRESS", Align::Left, Priority::High);
+  AddColumn(t, "NOTE", Align::Left, Priority::High);
+  AddRow(t, {Cell{"aa:bb:cc:dd:ee:01"}, Cell{"10.10.0.101"},
+             Cell{"a description long enough to matter here"}});
+  return t;
+}
+
+TEST(TableWidth, TheCallersWidthIsTheWidth) {
+  std::ostringstream out;
+  auto caps = PlainCaps(140);
+  Render(WideTable(), out, caps);
+  const auto text = out.str();
+  EXPECT_NE(text.find("aa:bb:cc:dd:ee:01"), std::string::npos)
+      << "the MAC was cut even though 140 columns were asked for:\n"
+      << text;
+  EXPECT_NE(text.find("a description long enough to matter here"),
+            std::string::npos);
+  EXPECT_EQ(text.find("clipped"), std::string::npos)
+      << "nothing was clipped, so nothing should say so";
+}
+
+TEST(TableWidth, ClippingIsAnnouncedWhenItCannotBeAvoided) {
+  std::ostringstream out;
+  // Every column is High priority, so none can be dropped and the
+  // content genuinely does not fit.
+  auto caps = PlainCaps(30);
+  Render(WideTable(), out, caps);
+  const auto text = out.str();
+  EXPECT_NE(text.find("clipped"), std::string::npos)
+      << "silent truncation is indistinguishable from data:\n"
+      << text;
+  // The wording is the kept implementation's (the two branches fixed
+  // this independently); the property is that the note exists.
+  EXPECT_NE(text.find("values are clipped"), std::string::npos) << text;
+}
+
+TEST(TableWidth, TheClippingNoteFitsTheWidthItApologisesFor) {
+  // The note was one line of about 85 columns, so on a 40-column
+  // terminal the apology for clipping was itself the widest thing on
+  // screen, and was clipped.
+  std::ostringstream out;
+  Render(WideTable(), out, PlainCaps(40));
+  const auto text = out.str();
+  EXPECT_NE(text.find("clipped"), std::string::npos) << text;
+  std::istringstream lines(text);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (line.find("note:") == std::string::npos &&
+        line.find("Widen") == std::string::npos &&
+        line.find("json") == std::string::npos) {
+      continue;
+    }
+    EXPECT_LE(MaxLineColumns(line), 40u) << text;
+  }
+}
+
+TEST(TableWidth, DroppingLowPriorityColumnsStillCountsAsFitting) {
+  Table t;
+  AddColumn(t, "MAC", Align::Left, Priority::High);
+  AddColumn(t, "ADDRESS", Align::Left, Priority::High);
+  AddColumn(t, "COMMENT", Align::Left, Priority::Low);
+  AddRow(t, {Cell{"aa:bb:cc:dd:ee:01"}, Cell{"10.10.0.101"},
+             Cell{"a long comment that has to go somewhere"}});
+  std::ostringstream out;
+  auto caps = PlainCaps(44);
+  Render(t, out, caps);
+  const auto text = out.str();
+  EXPECT_EQ(text.find("COMMENT"), std::string::npos)
+      << "the droppable column should have been dropped";
+  EXPECT_NE(text.find("aa:bb:cc:dd:ee:01"), std::string::npos)
+      << text;
+  EXPECT_EQ(text.find("clipped"), std::string::npos)
+      << "dropping a column is not clipping one:\n" << text;
+}
+
+// -- errors that fit ---------------------------------------------------
+//
+// The error box is where the words telling an operator what to do next
+// live. It used to cut them at the terminal edge with nothing to
+// signal that the rest existed, so a long hint arrived as half a
+// sentence — worst of all on the anti-lockout path, where the hint is
+// the recovery procedure.
+
+TEST(ErrorBox, TheHintSurvivesANarrowTerminal) {
+  const std::string hint =
+      "start it (systemctl start f-confd), or use `apply system` and "
+      "accept that a change which severs your access will not be "
+      "rolled back";
+  std::ostringstream out;
+  auto caps = ColorCaps(78);
+  Renderer r(out, caps);
+  RenderError("no_confd", "the revert timer lives in f-confd", hint,
+              r);
+  const auto text = out.str();
+  for (const char *word :
+       {"systemctl", "severs", "rolled", "back"}) {
+    EXPECT_NE(text.find(word), std::string::npos)
+        << "'" << word << "' was cut off:\n"
+        << text;
+  }
+}
+
+TEST(ErrorBox, PlainModeWrapsToo) {
+  std::ostringstream out;
+  auto caps = PlainCaps(60);
+  Renderer r(out, caps);
+  RenderError(
+      "code",
+      "a message long enough that it cannot possibly fit inside "
+      "sixty columns without being broken across lines",
+      "and a hint that is also far too long for one line of a narrow "
+      "terminal window",
+      r);
+  const auto text = out.str();
+  EXPECT_NE(text.find("broken across lines"), std::string::npos)
+      << text;
+  EXPECT_NE(text.find("terminal window"), std::string::npos) << text;
 }
 
 }  // namespace einheit::cli::render
