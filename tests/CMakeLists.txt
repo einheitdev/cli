@@ -24,6 +24,7 @@ einheit_add_test(test_confd_runtime)
 einheit_add_test(test_confd_transports)
 einheit_add_test(test_confd_persistence)
 einheit_add_test(test_confd_confirm)
+einheit_add_test(test_confd_health)
 einheit_add_test(test_confd_boot_apply)
 einheit_add_test(test_confd_boot_report)
 einheit_add_test(test_confd_durable_write)
@@ -37,6 +38,11 @@ target_link_libraries(test_oneshot PRIVATE nlohmann_json::nlohmann_json)
 einheit_add_test(test_fuzzy)
 einheit_add_test(test_auth)
 einheit_add_test(test_history_aliases)
+einheit_add_test(test_history)
+einheit_add_test(test_redact)
+einheit_add_test(test_history_explorer)
+einheit_add_test(test_commit_join)
+einheit_add_test(test_configure_reply)
 einheit_add_test(test_watch)
 einheit_add_test(test_net_parse)
 einheit_add_test(test_codec_resilience)
@@ -55,6 +61,7 @@ einheit_add_test(test_shell_escape)
 einheit_add_test(test_format_output)
 einheit_add_test(test_learning_daemon)
 einheit_add_test(test_theme)
+einheit_add_test(test_editor)
 einheit_add_test(test_config_tree)
 einheit_add_test(test_exerciser)
 einheit_add_test(test_lifecycle_fuzz)
@@ -112,3 +119,32 @@ target_include_directories(test_remote_transport
 target_link_libraries(test_remote_transport
   PRIVATE einheit_cli GTest::gtest GTest::gtest_main)
 gtest_discover_tests(test_remote_transport)
+
+# PTY suite. Drives the real `einheit` binary on a pseudo-terminal —
+# the only way to reach Ctrl-R, the arrow keys, the completion menu
+# and the full-screen explorer. Registered here so a change that
+# breaks the terminal surface fails `ctest` rather than waiting for
+# someone to walk a box.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_FOUND AND TARGET einheit)
+  add_test(NAME PtyHistory
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_history.py
+            $<TARGET_FILE:einheit>)
+  set_tests_properties(PtyHistory PROPERTIES TIMEOUT 300)
+  # The edit lock's central claim is about what happens when a
+  # session's PROCESS goes away, and there is no way to put that
+  # without a real process to kill.
+  add_test(NAME PtyEditLock
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_edit_lock.py
+            $<TARGET_FILE:einheit>)
+  set_tests_properties(PtyEditLock PROPERTIES TIMEOUT 300)
+  # RUN_SERIAL, and not as a convenience. Both suites drive real
+  # terminals and decide when a command has finished by watching for
+  # the prompt within a timeout; under a loaded `ctest -j` they read
+  # too early and report failures that are the scheduler's, not the
+  # product's. A suite that fails when the machine is busy is a suite
+  # people learn to ignore.
+  set_tests_properties(PtyHistory PtyEditLock PROPERTIES RUN_SERIAL TRUE)
+endif()

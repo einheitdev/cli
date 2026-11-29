@@ -32,6 +32,7 @@
 
 #include <gtest/gtest.h>
 
+#include "einheit/cli/confd/configure_reply.h"
 #include "einheit/cli/confd/edit_lock.h"
 #include "einheit/cli/confd/memory_backend.h"
 #include "einheit/cli/confd/runtime.h"
@@ -115,6 +116,14 @@ auto Ok(const protocol::Response &r) -> bool {
 
 auto Body(const protocol::Response &r) -> std::string {
   return {r.data.begin(), r.data.end()};
+}
+
+// A configure reply's session id is its FIRST LINE — a forced takeover
+// puts the displaced holder and the stash name after it. Read through
+// the framework's own reader so this model cannot drift from the wire
+// form it is modelling.
+auto SessionOf(const protocol::Response &r) -> std::string {
+  return SessionIdOf(r.data);
 }
 
 auto DiffConfigs(const Config &want, const Config &got)
@@ -206,7 +215,7 @@ auto RunSeed(std::uint32_t seed) -> void {
       ASSERT_EQ(Ok(resp), !model.session_open)
           << std::format("op {} {}: seed {}", op, what, seed);
       if (Ok(resp)) {
-        session = Body(resp);
+        session = SessionOf(resp);
         model.session_open = true;
         model.candidate = model.running;
       }
@@ -430,7 +439,7 @@ auto RunLockSeed(std::uint32_t seed) -> void {
           "op {} {}: seed {} ({})", op, what, seed,
           resp.error ? resp.error->message : "ok");
       if (Ok(resp)) {
-        model.session[c] = Body(resp);
+        model.session[c] = SessionOf(resp);
         model.lock = model.session[c];
         model.candidate[c] = model.running;
       } else {
@@ -446,7 +455,7 @@ auto RunLockSeed(std::uint32_t seed) -> void {
       ASSERT_TRUE(Ok(resp)) << std::format(
           "op {} {}: seed {} ({})", op, what, seed,
           resp.error ? resp.error->message : "ok");
-      model.session[c] = Body(resp);
+      model.session[c] = SessionOf(resp);
       model.lock = model.session[c];
       model.candidate[c] = model.running;
     } else if (roll < 50) {

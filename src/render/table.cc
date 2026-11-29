@@ -25,6 +25,7 @@
 #include <ftxui/dom/table.hpp>
 #include <ftxui/screen/color.hpp>
 #include <ftxui/screen/screen.hpp>
+#include <ftxui/screen/terminal.hpp>
 
 namespace einheit::cli::render {
 namespace {
@@ -591,6 +592,39 @@ auto ClearScreen(std::ostream &out, const TerminalCaps &caps)
   out << "\x1b[2J\x1b[H";
 }
 
+namespace {
+
+/// Break `text` on word boundaries so nothing longer than `width` is
+/// ever emitted. An error box is the one place where the words that
+/// tell an operator what to do next actually live; the box used to cut
+/// them at the terminal edge, so a long hint arrived as half a
+/// sentence with no sign that the rest existed.
+auto WrapWords(const std::string &text, std::size_t width)
+    -> std::vector<std::string> {
+  if (width < 16) width = 16;
+  std::vector<std::string> lines;
+  std::string line;
+  std::size_t i = 0;
+  while (i <= text.size()) {
+    const auto space = text.find(' ', i);
+    const auto word = text.substr(
+        i, space == std::string::npos ? std::string::npos : space - i);
+    if (!line.empty() && line.size() + 1 + word.size() > width) {
+      lines.push_back(line);
+      line.clear();
+    }
+    if (!line.empty()) line += ' ';
+    line += word;
+    if (space == std::string::npos) break;
+    i = space + 1;
+  }
+  if (!line.empty()) lines.push_back(line);
+  if (lines.empty()) lines.emplace_back();
+  return lines;
+}
+
+}  // namespace
+
 auto RenderError(const std::string &code, const std::string &message,
                  const std::string &hint, Renderer &renderer)
     -> void {
@@ -599,11 +633,18 @@ auto RenderError(const std::string &code, const std::string &message,
   const auto &theme = renderer.GetTheme();
   const bool colorful =
       !caps.force_plain && caps.colors != ColorDepth::None;
+  const std::size_t budget = caps.width > 0 ? caps.width : 80;
+  // Two border columns, two padding columns, and the "hint: " label.
+  const std::size_t text_width = budget > 12 ? budget - 10 : 16;
 
   if (!caps.unicode) {
-    renderer.Out() << std::format("[FAIL] {}: {}\n", code, message);
-    if (!hint.empty()) {
-      renderer.Out() << std::format("       hint: {}\n", hint);
+    for (const auto &l : WrapWords(std::format("{}: {}", code, message),
+                                   text_width)) {
+      renderer.Out() << "[FAIL] " << l << "\n";
+    }
+    for (const auto &l : WrapWords(hint, text_width)) {
+      if (hint.empty()) break;
+      renderer.Out() << "       hint: " << l << "\n";
     }
     return;
   }
@@ -612,7 +653,7 @@ auto RenderError(const std::string &code, const std::string &message,
   // `text()` never wraps and a screen fitted to it is clipped at the
   // real terminal -- 80 columns when piped -- so `--width 220` still
   // cut a hint mid-word, and the hint is the part that says what to do.
-  const std::size_t budget = caps.width > 0 ? caps.width : 80;
+  // `budget` is the one computed above, for the plain branch too.
   // Two columns of border either side of the content.
   const std::size_t inner = budget > 4 ? budget - 2 : 2;
   const std::string hint_label = "hint: ";

@@ -22,6 +22,7 @@
 
 #include <gtest/gtest.h>
 
+#include "einheit/cli/confd/configure_reply.h"
 #include "einheit/cli/confd/edit_lock.h"
 #include "einheit/cli/confd/memory_backend.h"
 #include "einheit/cli/confd/runtime.h"
@@ -86,6 +87,12 @@ auto Req(const std::string &command, std::vector<std::string> args = {},
 
 auto Body(const protocol::Response &r) -> std::string {
   return std::string(r.data.begin(), r.data.end());
+}
+
+// A configure reply's session id is its FIRST LINE; a forced takeover
+// puts the displaced holder and the stash name on the lines after it.
+auto Session(const protocol::Response &r) -> std::string {
+  return SessionIdOf(r.data);
 }
 
 auto Ok(const protocol::Response &r) -> bool {
@@ -265,7 +272,7 @@ TEST(ConfdEditLock, ConfigureForceTakesOverAcrossRuntimes) {
   auto stolen =
       b.HandleRequest(Req("configure_force", {}, std::nullopt, "bob"));
   ASSERT_TRUE(Ok(stolen));
-  const auto session_b = Body(stolen);
+  const auto session_b = Session(stolen);
   EXPECT_FALSE(session_b.empty());
 
   auto held = b.EditLockState();
@@ -284,7 +291,7 @@ TEST(ConfdEditLock, AStolenSessionCannotCommit) {
 
   auto opened = a.HandleRequest(Req("configure", {}, std::nullopt, "alice"));
   ASSERT_TRUE(Ok(opened));
-  const auto session_a = Body(opened);
+  const auto session_a = Session(opened);
   ASSERT_TRUE(Ok(a.HandleRequest(Req("set", {"name", "alice-was-here"},
                                      session_a, "alice"))));
 
@@ -315,7 +322,8 @@ TEST(ConfdEditLock, CommitReleasesTheLock) {
 
   auto opened = a.HandleRequest(Req("configure", {}, std::nullopt, "alice"));
   ASSERT_TRUE(Ok(opened));
-  ASSERT_TRUE(Ok(a.HandleRequest(Req("commit", {}, Body(opened), "alice"))));
+  ASSERT_TRUE(
+      Ok(a.HandleRequest(Req("commit", {}, Session(opened), "alice"))));
   EXPECT_FALSE(a.EditLockState().has_value());
   // bob can now edit without forcing.
   EXPECT_TRUE(
@@ -335,7 +343,7 @@ TEST(ConfdEditLock, RollbackCandidateReleasesTheLock) {
   // This is the path `exit` takes out of configure mode, so it is the
   // one that decides whether leaving the shell frees the lock.
   ASSERT_TRUE(Ok(a.HandleRequest(
-      Req("rollback", {"candidate"}, Body(opened), "alice"))));
+      Req("rollback", {"candidate"}, Session(opened), "alice"))));
   EXPECT_FALSE(a.EditLockState().has_value());
   EXPECT_TRUE(
       Ok(b.HandleRequest(Req("configure", {}, std::nullopt, "bob"))));
@@ -374,7 +382,7 @@ TEST(ConfdEditLock, ShowStatusReportsTheHolder) {
   ASSERT_TRUE(Ok(opened));
   auto busy_status = Body(rt.HandleRequest(Req("show_status")));
   EXPECT_NE(busy_status.find("lock_holder=alice"), std::string::npos);
-  EXPECT_NE(busy_status.find("lock_session=" + Body(opened)),
+  EXPECT_NE(busy_status.find("lock_session=" + Session(opened)),
             std::string::npos);
   EXPECT_NE(busy_status.find("lock_since="), std::string::npos);
 }
@@ -399,18 +407,18 @@ TEST(ConfdEditLock, InMemoryRuntimeStillRefusesASecondConfigure) {
   EXPECT_TRUE(Ok(forced));
 }
 
-TEST(ConfdEditLock, ForcedTakeoverDiscardsThePreviousCandidate) {
+TEST(ConfdEditLock, ForcedTakeoverDiscardsThePreviousCandidateFromTheSession) {
   MemoryBackend backend(TestSchema());
   Runtime rt(backend, {});
   auto opened = rt.HandleRequest(Req("configure", {}, std::nullopt, "alice"));
   ASSERT_TRUE(Ok(opened));
   ASSERT_TRUE(Ok(rt.HandleRequest(
-      Req("set", {"name", "alice-draft"}, Body(opened), "alice"))));
+      Req("set", {"name", "alice-draft"}, Session(opened), "alice"))));
 
   auto forced =
       rt.HandleRequest(Req("configure_force", {}, std::nullopt, "bob"));
   ASSERT_TRUE(Ok(forced));
-  const auto session_b = Body(forced);
+  const auto session_b = Session(forced);
   // bob's candidate is seeded from running, not inherited from alice.
   auto diff = Body(rt.HandleRequest(Req("show_diff", {}, session_b, "bob")));
   EXPECT_NE(diff.find("nothing to commit"), std::string::npos);
@@ -434,18 +442,355 @@ TEST(ConfdEditLock, ASecondRuntimeSeesCommitsMadeByTheFirst) {
   auto opened = a.HandleRequest(Req("configure", {}, std::nullopt, "alice"));
   ASSERT_TRUE(Ok(opened));
   ASSERT_TRUE(Ok(a.HandleRequest(
-      Req("set", {"name", "from-alice"}, Body(opened), "alice"))));
-  ASSERT_TRUE(Ok(a.HandleRequest(Req("commit", {}, Body(opened), "alice"))));
+      Req("set", {"name", "from-alice"}, Session(opened), "alice"))));
+  ASSERT_TRUE(
+      Ok(a.HandleRequest(Req("commit", {}, Session(opened), "alice"))));
 
   auto opened_b = b.HandleRequest(Req("configure", {}, std::nullopt, "bob"));
   ASSERT_TRUE(Ok(opened_b));
   EXPECT_EQ(b.Running().at("name"), "from-alice");
   ASSERT_TRUE(Ok(b.HandleRequest(
-      Req("set", {"port", "42"}, Body(opened_b), "bob"))));
-  ASSERT_TRUE(Ok(b.HandleRequest(Req("commit", {}, Body(opened_b), "bob"))));
+      Req("set", {"port", "42"}, Session(opened_b), "bob"))));
+  ASSERT_TRUE(
+      Ok(b.HandleRequest(Req("commit", {}, Session(opened_b), "bob"))));
   // bob's commit carries alice's change forward instead of dropping it.
   EXPECT_EQ(backend.DeviceState().at("name"), "from-alice");
   EXPECT_EQ(backend.DeviceState().at("port"), "42");
+}
+
+// ── Whose process the lock is really about ──────────────────────
+//
+// docs/EDIT_LOCK.md finding 1. On a daemon-hosted confd the lock's own
+// PID field is the DAEMON's, and a daemon is alive whenever anybody
+// can read the lock at all — so the stale rule could never fire on the
+// one deployment where a client dying is the common failure.
+
+TEST(EditLock, ADeadClientBehindALiveHostIsStale) {
+  auto lock = MakeLock("alice", "s-1", static_cast<std::int64_t>(::getpid()));
+  // The host process is this very test — as alive as a process gets.
+  ASSERT_EQ(EditLockHolderLiveness(lock), HolderLiveness::kAlive);
+  // Now the operator's own CLI is named, and it is gone.
+  lock.client.pid = DeadPid();
+  lock.client.host = LocalHostId();
+  lock.client.start_ticks = 0;
+  EXPECT_EQ(EditLockHolderLiveness(lock), HolderLiveness::kGone);
+  EXPECT_FALSE(EditLockHolderAlive(lock));
+}
+
+TEST(EditLock, ARecycledClientPidIsNotTheHolder) {
+  // A pid alone is recycled. Without the start-time check a dead
+  // holder reads as live for the rest of the box's uptime, which is
+  // the same wedged box the stale rule exists to prevent.
+  auto lock = MakeLock("alice", "s-1", 0);
+  lock.client.pid = static_cast<std::int64_t>(::getpid());
+  lock.client.host = LocalHostId();
+  const auto real = ProcessStartTicks(lock.client.pid);
+  ASSERT_TRUE(real.has_value());
+  lock.client.start_ticks = *real;
+  EXPECT_EQ(EditLockHolderLiveness(lock), HolderLiveness::kAlive);
+  lock.client.start_ticks = *real + 1;
+  EXPECT_EQ(EditLockHolderLiveness(lock), HolderLiveness::kGone);
+}
+
+TEST(EditLock, AClientOnAnotherMachineIsCannotTellRatherThanAlive) {
+  auto lock = MakeLock("alice", "s-1", 0);
+  // A pid on another box is not a pid we can ask about, and probing it
+  // locally would answer about whatever happens to hold that number
+  // here.
+  lock.client.pid = static_cast<std::int64_t>(::getpid());
+  lock.client.host = "some-other-machine-id";
+  EXPECT_EQ(EditLockHolderLiveness(lock), HolderLiveness::kUnknown);
+  // Unknown still refuses: safe is not the same as true, and the word
+  // is what tells them apart.
+  EXPECT_TRUE(EditLockHolderAlive(lock));
+  EXPECT_EQ(HolderLivenessWord(HolderLiveness::kUnknown), "cannot tell");
+}
+
+TEST(EditLock, ClientIdentitySurvivesTheLockFile) {
+  TempDir dir("client_identity_roundtrip");
+  auto want = MakeLock("alice", "s-1", 4242);
+  want.client = SelfClientIdentity();
+  want.editor = "nano";
+  ASSERT_TRUE(AcquireEditLock(dir.str(), want, false).has_value());
+  auto read = ReadEditLock(dir.str());
+  ASSERT_TRUE(read.has_value());
+  ASSERT_TRUE(read->has_value());
+  EXPECT_EQ((*read)->client.pid, want.client.pid);
+  EXPECT_EQ((*read)->client.start_ticks, want.client.start_ticks);
+  EXPECT_EQ((*read)->client.host, want.client.host);
+  EXPECT_EQ((*read)->editor, "nano");
+}
+
+TEST(EditLock, AnEditorCanBeRecordedAgainstTheLockAndCleared) {
+  TempDir dir("lock_editor");
+  auto want = MakeLock("alice", "s-1", 4242);
+  ASSERT_TRUE(AcquireEditLock(dir.str(), want, false).has_value());
+  ASSERT_TRUE(SetEditLockEditor(dir.str(), "s-1", "vi").has_value());
+  auto read = ReadEditLock(dir.str());
+  ASSERT_TRUE(read && read->has_value());
+  EXPECT_EQ((*read)->editor, "vi");
+  // Somebody else's session must not be able to annotate this lock.
+  ASSERT_TRUE(SetEditLockEditor(dir.str(), "s-2", "emacs").has_value());
+  read = ReadEditLock(dir.str());
+  ASSERT_TRUE(read && read->has_value());
+  EXPECT_EQ((*read)->editor, "vi");
+  ASSERT_TRUE(SetEditLockEditor(dir.str(), "s-1", "").has_value());
+  read = ReadEditLock(dir.str());
+  ASSERT_TRUE(read && read->has_value());
+  EXPECT_TRUE((*read)->editor.empty());
+}
+
+TEST(ConfdEditLock, ADeadClientsLockIsReclaimedByADaemonHostedRuntime) {
+  // The whole of finding 1 in one scenario: ONE Runtime (a daemon) and
+  // two clients. Without client identity the second `configure` is
+  // refused forever, because the pid in the lock is the daemon's own.
+  TempDir dir("dead_client_reclaim");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime rt(backend, opts);
+
+  auto first = Req("configure", {}, std::nullopt, "alice");
+  const auto dead = DeadPid();
+  first.flags["client_pid"] = std::to_string(dead);
+  first.flags["client_start"] = "0";
+  first.flags["client_host"] = LocalHostId();
+  ASSERT_TRUE(Ok(rt.HandleRequest(first)));
+
+  auto second = Req("configure", {}, std::nullopt, "bob");
+  second.flags["client_pid"] = std::to_string(::getpid());
+  second.flags["client_host"] = LocalHostId();
+  auto got = rt.HandleRequest(second);
+  EXPECT_TRUE(Ok(got)) << (got.error ? got.error->message : "");
+  auto held = rt.EditLockState();
+  ASSERT_TRUE(held.has_value());
+  EXPECT_EQ(held->holder, "bob");
+}
+
+// ── Force never discards ────────────────────────────────────────
+
+TEST(ConfdEditLock, ForcedTakeoverStashesTheDisplacedCandidate) {
+  // docs/EDIT_LOCK.md finding 3. The thief's edits win; the displaced
+  // operator's survive as a NAMED SAVED CONFIGURATION, and the proof
+  // is that loading it back produces the value they typed.
+  TempDir dir("force_stash");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime rt(backend, opts);
+
+  auto opened = rt.HandleRequest(Req("configure", {}, std::nullopt, "alice"));
+  ASSERT_TRUE(Ok(opened));
+  ASSERT_TRUE(Ok(rt.HandleRequest(
+      Req("set", {"name", "alice-spent-an-hour-on-this"},
+          Session(opened), "alice"))));
+
+  auto forced =
+      rt.HandleRequest(Req("configure_force", {}, std::nullopt, "bob"));
+  ASSERT_TRUE(Ok(forced));
+  const auto reply = ParseConfigureReply(Body(forced));
+  EXPECT_EQ(reply.displaced_holder, "alice");
+  ASSERT_FALSE(reply.stash.empty());
+  EXPECT_NE(reply.stash.find("stash-alice"), std::string::npos)
+      << reply.stash;
+
+  // It is a real saved configuration, listed like any other.
+  auto configs = Body(rt.HandleRequest(Req("show_configs")));
+  EXPECT_NE(configs.find(reply.stash), std::string::npos) << configs;
+
+  // And it restores the value alice typed — the claim that matters.
+  ASSERT_TRUE(Ok(rt.HandleRequest(Req("load_replace", {reply.stash},
+                                      reply.session_id, "bob"))));
+  auto diff = Body(rt.HandleRequest(
+      Req("show_diff", {}, reply.session_id, "bob")));
+  EXPECT_NE(diff.find("alice-spent-an-hour-on-this"), std::string::npos)
+      << diff;
+}
+
+TEST(ConfdEditLock, ADisplacedSessionInAnotherProcessStashesItsOwnWork) {
+  // The thief cannot reach a candidate that lives in another process's
+  // memory, so the loser stashes its own the moment it finds out — and
+  // the refusal names the file rather than only naming the thief.
+  TempDir dir("cross_process_stash");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime a(backend, opts);
+  Runtime b(backend, opts);
+
+  auto opened = a.HandleRequest(Req("configure", {}, std::nullopt, "alice"));
+  ASSERT_TRUE(Ok(opened));
+  ASSERT_TRUE(Ok(a.HandleRequest(Req("set", {"name", "alices-draft"},
+                                     Session(opened), "alice"))));
+  ASSERT_TRUE(
+      Ok(b.HandleRequest(Req("configure_force", {}, std::nullopt, "bob"))));
+
+  auto refused =
+      a.HandleRequest(Req("commit", {}, Session(opened), "alice"));
+  ASSERT_FALSE(Ok(refused));
+  ASSERT_TRUE(refused.error.has_value());
+  EXPECT_EQ(refused.error->code, "lock_lost");
+  EXPECT_NE(refused.error->hint.find("stash-alice"), std::string::npos)
+      << refused.error->hint;
+  EXPECT_NE(refused.error->hint.find("load replace"), std::string::npos)
+      << refused.error->hint;
+
+  // Extract the stash name out of the hint the operator was given and
+  // prove that following the instruction gets their work back.
+  const auto &hint = refused.error->hint;
+  const auto at = hint.find("stash-alice");
+  const auto end = hint.find(',', at);
+  const auto name = hint.substr(at, end - at);
+  auto opened_b = b.HandleRequest(Req("configure", {}, std::nullopt, "bob"));
+  // b already holds the lock from the force; reuse that session.
+  const auto sess_b =
+      Ok(opened_b) ? Session(opened_b) : b.EditLockState()->session_id;
+  auto loaded =
+      b.HandleRequest(Req("load_replace", {name}, sess_b, "bob"));
+  ASSERT_TRUE(Ok(loaded)) << (loaded.error ? loaded.error->message : "");
+  auto diff = Body(b.HandleRequest(Req("show_diff", {}, sess_b, "bob")));
+  EXPECT_NE(diff.find("alices-draft"), std::string::npos) << diff;
+}
+
+TEST(ConfdEditLock, AnEmptyCandidateIsNotStashedAndSaysSo) {
+  // A name in `show configs` that restores nothing is worse than no
+  // name: it reads as recoverable work that is not there.
+  TempDir dir("empty_stash");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime rt(backend, opts);
+  ASSERT_TRUE(
+      Ok(rt.HandleRequest(Req("configure", {}, std::nullopt, "alice"))));
+  auto forced =
+      rt.HandleRequest(Req("configure_force", {}, std::nullopt, "bob"));
+  ASSERT_TRUE(Ok(forced));
+  const auto reply = ParseConfigureReply(Body(forced));
+  EXPECT_EQ(reply.displaced_holder, "alice");
+  EXPECT_EQ(reply.stash, "<nothing to stash>");
+  auto configs = Body(rt.HandleRequest(Req("show_configs")));
+  EXPECT_EQ(configs.find("stash-"), std::string::npos) << configs;
+}
+
+// ── clear lock ──────────────────────────────────────────────────
+
+TEST(ConfdEditLock, ClearLockReleasesAndKeepsTheWork) {
+  TempDir dir("clear_lock");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime rt(backend, opts);
+  auto opened = rt.HandleRequest(Req("configure", {}, std::nullopt, "alice"));
+  ASSERT_TRUE(Ok(opened));
+  ASSERT_TRUE(Ok(rt.HandleRequest(
+      Req("set", {"name", "half-typed"}, Session(opened), "alice"))));
+
+  auto cleared =
+      rt.HandleRequest(Req("clear_lock", {}, std::nullopt, "alice"));
+  ASSERT_TRUE(Ok(cleared)) << (cleared.error ? cleared.error->message : "");
+  const auto body = Body(cleared);
+  EXPECT_NE(body.find("cleared=yes"), std::string::npos) << body;
+  EXPECT_NE(body.find("stashed=stash-alice"), std::string::npos) << body;
+  EXPECT_NE(body.find("restore=load replace stash-alice"),
+            std::string::npos)
+      << body;
+  EXPECT_FALSE(rt.EditLockState().has_value());
+  // And configure mode is genuinely free afterwards.
+  EXPECT_TRUE(
+      Ok(rt.HandleRequest(Req("configure", {}, std::nullopt, "bob"))));
+}
+
+TEST(ConfdEditLock, ClearLockRefusesALiveHolderUntilTheWordIsSaid) {
+  // Releasing a lock whose holder is demonstrably still running is a
+  // decision, not a repair.
+  TempDir dir("clear_lock_live");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime a(backend, opts);
+  Runtime b(backend, opts);
+  ASSERT_TRUE(
+      Ok(a.HandleRequest(Req("configure", {}, std::nullopt, "alice"))));
+
+  auto refused = b.HandleRequest(Req("clear_lock", {}, std::nullopt, "bob"));
+  ASSERT_FALSE(Ok(refused));
+  EXPECT_EQ(refused.error->code, "holder_alive");
+  EXPECT_NE(refused.error->message.find("alice"), std::string::npos);
+
+  auto forced =
+      b.HandleRequest(Req("clear_lock", {"force"}, std::nullopt, "bob"));
+  ASSERT_TRUE(Ok(forced)) << (forced.error ? forced.error->message : "");
+  EXPECT_FALSE(b.EditLockState().has_value());
+  // alice's candidate is in her own process; her Runtime stashes it
+  // when she next tries to use it, and the message says so rather than
+  // claiming to have saved something it never saw.
+  EXPECT_NE(Body(forced).find("another process"), std::string::npos)
+      << Body(forced);
+}
+
+TEST(ConfdEditLock, ClearLockOnAFreeBoxIsNotAnError) {
+  TempDir dir("clear_lock_free");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime rt(backend, opts);
+  auto r = rt.HandleRequest(Req("clear_lock", {}, std::nullopt, "bob"));
+  ASSERT_TRUE(Ok(r));
+  EXPECT_NE(Body(r).find("cleared=no"), std::string::npos) << Body(r);
+}
+
+TEST(ConfdEditLock, ShowStatusSeparatesAliveFromCannotTell) {
+  // The three screens must differ. A status that says the same thing
+  // whether the holder is typing or unreachable is the defect.
+  TempDir dir("status_liveness");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime rt(backend, opts);
+
+  auto free_status = Body(rt.HandleRequest(Req("show_status")));
+  EXPECT_NE(free_status.find("lock_holder=<none>"), std::string::npos);
+
+  auto local = Req("configure", {}, std::nullopt, "alice");
+  local.flags["client_pid"] = std::to_string(::getpid());
+  local.flags["client_start"] =
+      std::to_string(ProcessStartTicks(::getpid()).value_or(0));
+  local.flags["client_host"] = LocalHostId();
+  ASSERT_TRUE(Ok(rt.HandleRequest(local)));
+  auto alive = Body(rt.HandleRequest(Req("show_status")));
+  EXPECT_NE(alive.find("lock_holder_state=alive"), std::string::npos)
+      << alive;
+  EXPECT_NE(alive.find("lock_idle_s="), std::string::npos) << alive;
+
+  ASSERT_TRUE(
+      Ok(rt.HandleRequest(Req("clear_lock", {"force"}, std::nullopt, "x"))));
+  auto remote = Req("configure", {}, std::nullopt, "carol");
+  remote.flags["client_pid"] = std::to_string(::getpid());
+  remote.flags["client_host"] = "a-machine-id-that-is-not-this-one";
+  ASSERT_TRUE(Ok(rt.HandleRequest(remote)));
+  auto unknown = Body(rt.HandleRequest(Req("show_status")));
+  EXPECT_NE(unknown.find("lock_holder_state=cannot tell"),
+            std::string::npos)
+      << unknown;
+  EXPECT_NE(alive, unknown);
+}
+
+TEST(ConfdEditLock, ShowStatusReportsTheEditorAnOpenSessionIsRunning) {
+  // "held and silent for twenty minutes" is healthy when an editor is
+  // open, and the lock is the only place that can say so.
+  TempDir dir("status_editor");
+  MemoryBackend backend(TestSchema());
+  RuntimeOptions opts;
+  opts.state_dir = dir.str();
+  Runtime rt(backend, opts);
+  auto opened = rt.HandleRequest(Req("configure", {}, std::nullopt, "alice"));
+  ASSERT_TRUE(Ok(opened));
+  auto before = Body(rt.HandleRequest(Req("show_status")));
+  EXPECT_EQ(before.find("lock_editor="), std::string::npos) << before;
+  ASSERT_TRUE(
+      SetEditLockEditor(dir.str(), Session(opened), "nano").has_value());
+  auto after = Body(rt.HandleRequest(Req("show_status")));
+  EXPECT_NE(after.find("lock_editor=nano"), std::string::npos) << after;
 }
 
 }  // namespace

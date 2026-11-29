@@ -25,7 +25,9 @@
 
 #include "einheit/cli/audit.h"
 #include "einheit/cli/confd/boot_report.h"
+#include "einheit/cli/confd/commit_reply.h"
 #include "einheit/cli/confd/config_file.h"
+#include "einheit/cli/confd/configure_reply.h"
 #include "einheit/cli/confd/edit_lock.h"
 #include "einheit/cli/confd/store.h"
 #include "einheit/cli/schema.h"
@@ -75,6 +77,17 @@ auto EncodeString(const std::string &s) -> std::vector<std::uint8_t> {
   return std::vector<std::uint8_t>(s.begin(), s.end());
 }
 
+// Join for the one place a refusal has to print a vocabulary.
+auto JoinWith(const std::vector<std::string> &v, std::string_view sep)
+    -> std::string {
+  std::string out;
+  for (const auto &s : v) {
+    if (!out.empty()) out += sep;
+    out += s;
+  }
+  return out;
+}
+
 // The renderer gives `message` one line and truncates the overflow, so
 // anything the operator needs in order to act belongs in `hint`, which
 // gets its own line — not appended to the message where it is exactly
@@ -112,6 +125,13 @@ struct ActiveSession {
   Candidate candidate;
   std::string author;
   std::string acquired_at;
+  /// The operator's own process, when the client reported it. Held so
+  /// a re-write of the lock file (an editor starting, say) does not
+  /// silently drop the identity liveness is judged by.
+  ClientIdentity client;
+  /// Epoch ms of the last request this session sent. Reported as idle
+  /// time and never acted on — see docs/EDIT_LOCK.md finding 2.
+  std::int64_t last_seen_ms = 0;
 };
 
 struct Runtime::Impl {
@@ -140,6 +160,24 @@ struct Runtime::Impl {
   std::condition_variable cv;
   std::thread timer;
   std::atomic<bool> stop{false};
+
+  // The health surface behind `commit auto`.
+  std::shared_ptr<const HealthRegistry> health;
+  std::chrono::milliseconds health_timeout{std::chrono::seconds(60)};
+  std::chrono::milliseconds health_interval{std::chrono::seconds(5)};
+  // Bumped every time a window is armed. A worker compares it on every
+  // wakeup and exits when it is stale, which is how a check belonging
+  // to a window that has already been confirmed, superseded or
+  // reverted stops without anyone having to reach into it.
+  std::uint64_t health_gen = 0;
+  // Workers, with a flag each says it has finished by. They cannot be
+  // joined from a request handler — HandleRequest holds `mu` for the
+  // whole request and a worker mid-evaluation will want it — so a
+  // finished worker is joined by the NEXT arm, and any survivor by the
+  // destructor. The flag is set as the worker's last act, so joining
+  // one that has set it cannot block.
+  std::vector<std::pair<std::shared_ptr<std::atomic<bool>>, std::thread>>
+      health_workers;
 
   explicit Impl(ConfigBackend &b) : backend(b) {}
 
@@ -225,6 +263,7 @@ auto CurrentLock(const Runtime::Impl &d) -> std::optional<EditLock> {
   lock.session_id = d.active->id;
   lock.pid = ::getpid();
   lock.acquired_at = d.active->acquired_at;
+  lock.client = d.active->client;
   return lock;
 }
 
@@ -262,6 +301,95 @@ auto RefreshFromStore(Runtime::Impl &d) -> void {
   d.cv.notify_all();  // the adopted window may need arming
 }
 
+// Prefix every stashed candidate carries, so `show configs` groups
+// them and an operator can tell a rescued session from a deliberate
+// `save`.
+constexpr const char *kStashPrefix = "stash-";
+
+// Reduce an arbitrary string to something ValidConfigName accepts.
+// Everything outside [A-Za-z0-9._-] becomes '-'.
+auto SanitizeNameComponent(const std::string &s) -> std::string {
+  std::string out;
+  for (const char c : s) {
+    const bool ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                    (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                    c == '-';
+    out += ok ? c : '-';
+  }
+  return out;
+}
+
+// Read the client identity the CLI put on its request. Absent fields
+// mean "not reported", which is what a client too old to send it — or
+// a product that embeds the Runtime and does not need to — looks like.
+auto ClientFromRequest(const protocol::Request &req) -> ClientIdentity {
+  ClientIdentity c;
+  const auto num = [&](const char *key) -> std::uint64_t {
+    auto it = req.flags.find(key);
+    if (it == req.flags.end()) return 0;
+    std::uint64_t v = 0;
+    for (const char ch : it->second) {
+      if (ch < '0' || ch > '9') return 0;
+      v = v * 10 + static_cast<std::uint64_t>(ch - '0');
+    }
+    return v;
+  };
+  c.pid = static_cast<std::int64_t>(num("client_pid"));
+  c.start_ticks = num("client_start");
+  if (auto it = req.flags.find("client_host"); it != req.flags.end()) {
+    c.host = it->second;
+  }
+  return c;
+}
+
+// Write a candidate out as a saved configuration so a displaced
+// operator can get it back.
+//
+// This is the whole answer to "force must not silently discard someone
+// else's edits" (docs/EDIT_LOCK.md finding 3). It goes through the
+// config-file surface confd already has rather than inventing a stash
+// format: the recovery verb (`load replace <name>`) already exists,
+// the name is already validated, the write is already atomic, and the
+// result already shows up in `show configs`.
+//
+// An empty candidate is NOT stashed — a name in `show configs` that
+// restores nothing is worse than no name at all.
+auto StashCandidate(Runtime::Impl &d, const protocol::Request &req,
+                    const std::string &holder, const Candidate &cand)
+    -> std::optional<std::string> {
+  if (cand.values.empty()) return std::nullopt;
+  const auto dir = ConfigDir(d);
+  if (dir.empty()) return std::nullopt;
+  // The timestamp keeps a second displacement of the same operator
+  // from overwriting the first — losing a stash to another takeover
+  // would be the very failure this exists to prevent. It is compacted
+  // to alphanumerics rather than sanitised in place, because this name
+  // is something an operator has to READ off a refusal message and
+  // TYPE into `load replace`: an RFC 3339 timestamp with its dashes
+  // and colons turned into more dashes is 25 characters of noise that
+  // wraps across the error box's border.
+  std::string stamp;
+  for (const char c : audit::NowTimestamp()) {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z')) {
+      stamp += c;
+    }
+  }
+  std::string name =
+      std::format("{}{}-{}", kStashPrefix,
+                  SanitizeNameComponent(holder.empty() ? "unknown" : holder),
+                  stamp);
+  if (name.size() > 64) name.resize(64);
+  if (!ValidConfigName(name)) return std::nullopt;
+  auto path = ConfigFilePath(dir, name);
+  if (!path) return std::nullopt;
+  if (auto w = WriteConfigFile(*path, cand.values); !w) {
+    d.Emit(req, "stash", false, w.error().message);
+    return std::nullopt;
+  }
+  return name;
+}
+
 auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
                      bool force) -> protocol::Response {
   const std::string label = force ? "configure force" : "configure";
@@ -270,17 +398,56 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
   protocol::Response r;
   r.id = req.id;
   std::optional<EditLock> displaced;
+  // Set when a forced takeover displaced work that had to be kept.
+  std::optional<std::string> stashed;
+  // Whether the displaced candidate was ours to look at in the first
+  // place. Distinguishes "they had typed nothing" from "we could not
+  // see what they typed", which are different things to tell someone.
+  bool had_local_candidate = false;
+  // Whether the displaced holder's process was already gone, which is
+  // a different event from taking a session off a colleague.
+  bool reclaimed = false;
   if (d.active) {
-    if (!force) {
+    had_local_candidate = true;
+    const auto held = CurrentLock(d);
+    const auto liveness = held ? EditLockHolderLiveness(*held)
+                               : HolderLiveness::kUnknown;
+    // A holder whose client is demonstrably gone is reclaimed rather
+    // than refused, exactly as a stale lock FILE is — and this check
+    // has to be here rather than only inside AcquireEditLock, because
+    // a daemon serving many clients answers from this in-memory
+    // session and never reaches the file's stale path at all. Without
+    // it the whole of finding 1 stays true one level up: an SSH drop
+    // wedges configure mode on a daemon-hosted confd forever.
+    const bool reclaimable = liveness == HolderLiveness::kGone;
+    if (!force && !reclaimable) {
       d.Emit(req, label, false, "session busy");
       return ErrorResponse(
           req, "session_busy",
-          std::format("configure mode is held by {} (session {})",
-                      d.active->author, d.active->id),
-          "`configure force` takes it over, discarding their "
-          "candidate");
+          std::format("configure mode is held by {} (session {}, {})",
+                      d.active->author, d.active->id,
+                      HolderLivenessWord(liveness)),
+          "`show status` says since when and whether their session is "
+          "still running; `configure force` takes it over and stashes "
+          "their candidate");
     }
-    displaced = CurrentLock(d);
+    // Stash either way. A reclaim is not a lesser event than a force
+    // as far as the displaced operator's work is concerned: their
+    // editor died, and the text they had typed into the candidate is
+    // exactly what they will come back looking for.
+    // (The cross-process case is answered by the loser instead — see
+    // LockLostResponse.)
+    stashed = StashCandidate(d, req, d.active->author, d.active->candidate);
+    displaced = held;
+    if (reclaimable && !force) {
+      reclaimed = true;
+      d.Emit(req, label, true,
+             std::format("reclaimed a session from {} whose client is "
+                         "gone (session {}); candidate stashed as {}",
+                         d.active->author, d.active->id,
+                         stashed.value_or("<nothing to stash>")));
+      d.active.reset();
+    }
   }
 
   ActiveSession s;
@@ -288,6 +455,8 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
                      ++g_session_counter);
   s.author = req.user;
   s.acquired_at = audit::NowTimestamp();
+  s.client = ClientFromRequest(req);
+  s.last_seen_ms = NowMs();
 
   if (!d.state_dir.empty()) {
     EditLock want;
@@ -295,6 +464,7 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
     want.session_id = s.id;
     want.pid = static_cast<std::int64_t>(::getpid());
     want.acquired_at = s.acquired_at;
+    want.client = s.client;
     auto got = AcquireEditLock(d.state_dir, want, force);
     if (!got) {
       const bool held = got.error().code == LockError::Held;
@@ -307,10 +477,15 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
     }
     if (got->stolen_from) {
       displaced = got->stolen_from;
-    } else if (got->reclaimed_from && !displaced) {
-      // A holder whose process died: reclaimed silently, but recorded,
-      // because "the box was wedged in configure mode" is exactly the
-      // kind of thing an operator later needs the audit log to explain.
+    } else if (got->reclaimed_from) {
+      // A holder whose process died. Reclaimed without force, but NOT
+      // silently: "the box was wedged in configure mode and somebody
+      // took it back" is exactly what an operator later needs the
+      // audit log — and the screen in front of them — to explain.
+      if (!displaced) {
+        displaced = got->reclaimed_from;
+        reclaimed = true;
+      }
       d.Emit(req, label, true,
              std::format("reclaimed a stale lock from {} (session {})",
                          got->reclaimed_from->holder,
@@ -320,14 +495,49 @@ auto HandleConfigure(Runtime::Impl &d, const protocol::Request &req,
 
   s.candidate.values = d.running;  // seed from running
   d.active = std::move(s);
-  r.data = EncodeString(d.active->id);
+  ConfigureReply reply;
+  reply.session_id = d.active->id;
   if (displaced) {
+    reply.displaced_holder = displaced->holder;
+    reply.displaced_session = displaced->session_id;
+    reply.displaced_state = reclaimed ? "reclaimed — their process was "
+                                        "already gone"
+                                      : "taken over";
+    // Three different reasons a takeover can carry no stash, and they
+    // are not the same news. We saw an empty candidate; we could not
+    // see the candidate at all because it lives in another process's
+    // memory; or that process is gone and took it with it. Rendering
+    // all three as "<nothing to stash>" would tell an operator their
+    // colleague had typed nothing when in fact nobody looked.
+    if (stashed) {
+      reply.stash = *stashed;
+    } else if (had_local_candidate) {
+      reply.stash = "<nothing to stash>";
+    } else if (reclaimed) {
+      // The honest answer for an embedded product, and it is a real
+      // limit rather than an oversight: a Runtime that lives inside
+      // the operator's own CLI holds its candidate in that process's
+      // memory, so a killed process takes it with it. Nothing can
+      // stash what no longer exists, and claiming otherwise would be
+      // the worse failure. A daemon-hosted confd keeps the candidate
+      // and does stash it.
+      reply.stash =
+          "<gone with that process — an embedded candidate is not "
+          "durable>";
+    } else {
+      reply.stash =
+          "<not ours to save: that session's candidate lives in its "
+          "own process>";
+    }
     d.Emit(req, label, true,
-           std::format("took configure mode from {} (session {})",
-                       displaced->holder, displaced->session_id));
+           std::format("took configure mode from {} (session {}); "
+                       "candidate stashed as {}",
+                       displaced->holder, displaced->session_id,
+                       stashed.value_or("<nothing to stash>")));
   } else {
     d.Emit(req, label, true, "ok");
   }
+  r.data = EncodeString(FormatConfigureReply(reply));
   return r;
 }
 
@@ -420,6 +630,19 @@ auto AutoRevert(Runtime::Impl &d) -> void {
   note.command = "auto_revert";
   note.user = "confd";
   const auto reverted_to = d.pending.rollback_to;
+  // Why the window lapsed, when something was watching it. A rollback
+  // an operator cannot explain is a rollback they will disable.
+  std::string because;
+  if (!d.pending.check.empty()) {
+    because = std::format(
+        "; check `{}` never returned healthy (last: {}{}{}, {} run{})",
+        d.pending.check,
+        d.pending.check_state.empty() ? std::string("not_run")
+                                      : d.pending.check_state,
+        d.pending.check_detail.empty() ? "" : " — ",
+        d.pending.check_detail, d.pending.check_runs,
+        d.pending.check_runs == 1 ? "" : "s");
+  }
   auto applied = d.backend.Apply(target);
   if (applied) {
     CommitRecord c;
@@ -436,8 +659,8 @@ auto AutoRevert(Runtime::Impl &d) -> void {
   d.pending = PendingConfirm{};
   d.Persist(note);
   d.Emit(note, "auto-revert", applied.has_value(),
-         applied ? std::format("commit-confirm expired; reverted to commit {}",
-                               reverted_to)
+         applied ? std::format("commit-confirm expired; reverted to commit {}{}",
+                               reverted_to, because)
                  : applied.error().message);
 }
 
@@ -464,9 +687,20 @@ auto TimerLoop(Runtime::Impl &d) -> void {
 
 // Refusal shared by commit and commit-confirmed: our session lost the
 // edit lock to a `configure force` while we were editing.
+//
+// This is the CROSS-PROCESS half of "force never discards"
+// (docs/EDIT_LOCK.md finding 3). When the Runtime that was displaced
+// lives in another process — the embedded deployment, one Runtime per
+// logged-in operator — the thief could not stash this candidate
+// because it could not see it. So the loser stashes its own, at the
+// moment it finds out, and the refusal names the file rather than only
+// naming the thief.
 auto LockLostResponse(Runtime::Impl &d, const protocol::Request &req,
                       const std::string &label) -> protocol::Response {
-  d.Emit(req, label, false, "lock lost");
+  std::optional<std::string> stashed;
+  if (d.active) {
+    stashed = StashCandidate(d, req, d.active->author, d.active->candidate);
+  }
   std::string hint =
       "your candidate is still here; `configure force` takes the lock "
       "back";
@@ -475,6 +709,15 @@ auto LockLostResponse(Runtime::Impl &d, const protocol::Request &req,
                        "takes it back",
                        held->holder, held->session_id);
   }
+  if (stashed) {
+    hint += std::format(" — your work is saved as {}, restore it with "
+                        "`load replace {}`",
+                        *stashed, *stashed);
+  }
+  d.Emit(req, label, false,
+         stashed ? std::format("lock lost; candidate stashed as {}",
+                               *stashed)
+                 : std::string("lock lost"));
   return ErrorResponse(
       req, "lock_lost",
       "configure mode was taken over — nothing was committed",
@@ -513,7 +756,7 @@ auto HandleCommit(Runtime::Impl &d, const protocol::Request &req)
   d.Emit(req, "commit", true, superseded ? "ok (confirmed pending)" : "ok");
   protocol::Response r;
   r.id = req.id;
-  std::string body = std::format("commit_id={}", *applied);
+  std::string body = FormatCommitId(*applied);
   for (const auto &w : warnings) {
     body += std::format("\n!warning={}", w);
   }
@@ -565,7 +808,227 @@ auto HandleCommitConfirmed(Runtime::Impl &d, const protocol::Request &req)
   r.id = req.id;
   const auto secs = (d.pending.deadline_epoch_ms - NowMs()) / 1000;
   r.data = EncodeString(
-      std::format("commit_id={} confirm_within_s={}", *applied, secs));
+      std::format("{} confirm_within_s={}", FormatCommitId(*applied), secs));
+  return r;
+}
+
+// Everything `commit auto` adds to `commit confirmed`: a check, a
+// worker that evaluates it for as long as the window is open, and the
+// single narrow power that check has — to confirm.
+//
+// It has no other power. It cannot shorten the deadline, it cannot
+// roll back, it cannot re-arm. That asymmetry IS the fail-closed
+// design: a check that is broken, hung, killed or absent leaves the
+// window exactly as `commit confirmed` would have left it, and the
+// timer that was already there does the rollback.
+
+// Join every worker that has finished. Called with `mu` held; safe
+// because a worker sets its flag as its last act and is therefore not
+// waiting on anything by the time we look.
+auto ReapHealthWorkers(Runtime::Impl &d) -> void {
+  auto it = d.health_workers.begin();
+  while (it != d.health_workers.end()) {
+    if (it->first->load()) {
+      if (it->second.joinable()) it->second.join();
+      it = d.health_workers.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+// Record one evaluation against the window it belongs to. Caller holds
+// mu. Returns false when the window is no longer ours, which is the
+// worker's signal to stop.
+auto RecordHealthResult(Runtime::Impl &d, std::uint64_t gen,
+                        CommitId target, const HealthResult &res) -> bool {
+  if (d.stop.load() || gen != d.health_gen) return false;
+  if (!d.pending.armed || d.pending.pending_commit != target) return false;
+  d.pending.check_state = std::string(HealthVerdictWord(res.verdict));
+  d.pending.check_detail = res.detail;
+  d.pending.check_runs += 1;
+  return true;
+}
+
+// The worker. Runs the check, and confirms on — and only on — a
+// healthy verdict.
+auto HealthLoop(Runtime::Impl &d, std::uint64_t gen, CommitId target,
+                HealthCheck check,
+                std::shared_ptr<std::atomic<bool>> done) -> void {
+  // The abort callback is read from inside a check that may be
+  // sleeping or waiting on a child, so it must not take `mu`. `stop`
+  // is atomic for exactly this.
+  auto aborted = [&d] { return d.stop.load(); };
+
+  auto probe = d.health ? d.health->Build(check) : nullptr;
+  while (true) {
+    std::int64_t remaining_ms = 0;
+    std::chrono::milliseconds per_run{0};
+    {
+      std::unique_lock<std::mutex> lk(d.mu);
+      if (d.stop.load() || gen != d.health_gen) break;
+      if (!d.pending.armed || d.pending.pending_commit != target) break;
+      remaining_ms = d.pending.deadline_epoch_ms - NowMs();
+      if (remaining_ms <= 0) break;  // the timer owns it from here
+      // A check may never outlive the deadline it exists to close: the
+      // rollback must not wait on it.
+      per_run = std::min(d.health_timeout,
+                         std::chrono::milliseconds(remaining_ms));
+      if (probe == nullptr) {
+        HealthResult res;
+        res.verdict = HealthVerdict::kCouldNotRun;
+        res.detail = std::format(
+            "`{}` could not be built on this box — nothing is watching "
+            "this window and it will roll back on the deadline",
+            check.text);
+        protocol::Request note;
+        note.command = "commit_auto_check";
+        note.user = "confd";
+        RecordHealthResult(d, gen, target, res);
+        d.Persist(note);
+        d.Emit(note, "commit auto", false, res.detail);
+        break;
+      }
+    }
+
+    HealthContext ctx;
+    ctx.timeout = per_run;
+    ctx.aborted = aborted;
+    // Evaluated with `mu` RELEASED. A sixty-second check holding the
+    // runtime lock would block every other session on the box,
+    // including the `confirm` and the `rollback` an operator reaches
+    // for when they can see the check is wrong.
+    const HealthResult res = probe->Evaluate(ctx);
+
+    {
+      std::unique_lock<std::mutex> lk(d.mu);
+      if (!RecordHealthResult(d, gen, target, res)) break;
+      protocol::Request note;
+      note.command = "commit_auto_check";
+      note.user = "confd";
+      if (res.verdict == HealthVerdict::kHealthy) {
+        // The one thing a check can do.
+        const auto confirmed = d.pending.pending_commit;
+        d.pending = PendingConfirm{};
+        d.Persist(note);
+        d.cv.notify_all();  // stand the revert timer down
+        d.Emit(note, "commit auto", true,
+               std::format("check `{}` confirmed commit {}: {}",
+                           check.text, confirmed, res.detail));
+        break;
+      }
+      d.Persist(note);
+      d.Emit(note, "commit auto", false,
+             std::format("check `{}` returned {}: {}", check.text,
+                         HealthVerdictWord(res.verdict), res.detail));
+      if (!check.repeatable) {
+        // The script contract is one run under one hard timeout. An
+        // operator's program may do anything; running it again is not
+        // ours to decide, so the deadline takes it from here.
+        break;
+      }
+      // Wait out the interval, or wake early if the window is resolved
+      // or the daemon is stopping.
+      d.cv.wait_for(lk, d.health_interval);
+    }
+  }
+  done->store(true);
+}
+
+auto HandleCommitAuto(Runtime::Impl &d, const protocol::Request &req)
+    -> protocol::Response {
+  if (!d.active) {
+    d.Emit(req, "commit auto", false, "no session");
+    return ErrorResponse(req, "no_session",
+                         "nothing to commit — run `configure`");
+  }
+  if (req.args.size() < 2) {
+    d.Emit(req, "commit auto", false, "bad args");
+    return ErrorResponse(req, "bad_args",
+                         "usage: commit auto <minutes> <check>",
+                         d.health ? std::format("checks this box knows: {}",
+                                                JoinWith(d.health->Grammars(),
+                                                         "; "))
+                                  : std::string());
+  }
+  auto minutes = ParseMinutes(req.args[0]);
+  if (!minutes) {
+    d.Emit(req, "commit auto", false, "bad minutes");
+    return ErrorResponse(req, "bad_args",
+                         "commit auto <minutes> <check>: minutes must be "
+                         "positive");
+  }
+  // No registry means no health surface. Refused, not degraded: a box
+  // that accepts a check it cannot run and reverts on the deadline is
+  // indistinguishable from a box whose check failed.
+  if (!d.health || d.health->Empty()) {
+    d.Emit(req, "commit auto", false, "no health checks");
+    return ErrorResponse(
+        req, "no_health_checks",
+        "this daemon registers no health checks, so there is nothing "
+        "that could confirm this commit",
+        "use `commit confirmed <minutes>` and confirm it yourself");
+  }
+  // Validated BEFORE anything is applied. A typo must cost a refusal,
+  // not a window that could never have confirmed and a rollback five
+  // minutes later.
+  const std::vector<std::string> tokens(req.args.begin() + 1,
+                                        req.args.end());
+  auto check = d.health->Parse(tokens);
+  if (!check) {
+    d.Emit(req, "commit auto", false, "bad check");
+    return ErrorResponse(req, "bad_check", check.error(),
+                         "nothing was applied");
+  }
+  if (!StillHoldsLock(d)) return LockLostResponse(d, req, "commit auto");
+  auto applied = ApplyAndRecord(d, req, d.active->candidate, d.active->author);
+  if (!applied) {
+    d.Emit(req, "commit auto", false, "apply failed");
+    return ErrorResponse(req, "apply_failed", applied.error().message);
+  }
+  ReleaseLock(d);
+  d.active.reset();
+  d.pending.armed = true;
+  d.pending.pending_commit = *applied;
+  d.pending.rollback_to =
+      d.history.size() >= 2 ? d.history[d.history.size() - 2].id : 0;
+  d.pending.deadline_epoch_ms =
+      NowMs() + static_cast<std::int64_t>(*minutes * 60000.0);
+  d.pending.check = check->text;
+  d.pending.check_state = "not_run";
+  d.pending.check_detail.clear();
+  d.pending.check_runs = 0;
+  d.Persist(req);
+  d.cv.notify_all();  // wake the revert timer
+
+  ReapHealthWorkers(d);
+  ++d.health_gen;
+  auto done = std::make_shared<std::atomic<bool>>(false);
+  const auto gen = d.health_gen;
+  const auto target = *applied;
+  auto spec = *check;
+  d.health_workers.emplace_back(
+      done, std::thread([&d, gen, target, spec, done]() {
+        HealthLoop(d, gen, target, spec, done);
+      }));
+
+  d.Emit(req, "commit auto", true,
+         std::format("auto-revert armed for {} min; check `{}`", *minutes,
+                     check->text));
+  protocol::Response r;
+  r.id = req.id;
+  const auto secs = (d.pending.deadline_epoch_ms - NowMs()) / 1000;
+  const auto per_run = std::min(
+      d.health_timeout,
+      std::chrono::milliseconds(d.pending.deadline_epoch_ms - NowMs()));
+  // One field per line, because `check` is free text with spaces in it
+  // and the space-separated body `commit confirmed` replies with would
+  // deliver `counter` and silently drop `wan_total increasing`.
+  r.data = EncodeString(std::format(
+      "{}\nconfirm_within_s={}\ncheck_timeout_s={}\ncheck_repeats={}\n"
+      "check={}\n",
+      FormatCommitId(*applied), secs, per_run.count() / 1000,
+      check->repeatable ? "yes" : "no", check->text));
   return r;
 }
 
@@ -582,7 +1045,8 @@ auto HandleConfirm(Runtime::Impl &d, const protocol::Request &req)
   d.Emit(req, "confirm", true, std::format("confirmed commit {}", confirmed));
   protocol::Response r;
   r.id = req.id;
-  r.data = EncodeString(std::format("confirmed commit_id={}", confirmed));
+  r.data = EncodeString(
+      std::format("confirmed {}", FormatCommitId(confirmed)));
   return r;
 }
 
@@ -596,10 +1060,27 @@ auto RollbackTo(Runtime::Impl &d, const protocol::Request &req,
     d.Emit(req, label, false, "apply failed");
     return ErrorResponse(req, "apply_failed", applied.error().message);
   }
-  d.Emit(req, label, true, "ok");
+  // An operator rollback RESOLVES an open confirm window, exactly as a
+  // plain commit does. Leaving it armed means a second revert fires
+  // later and writes `rollback_to` over the revision the operator
+  // deliberately chose — silently, minutes after they thought they had
+  // dealt with it. This is the "abort now" half of the override, and
+  // it has to actually end the window for `commit auto` to be safe:
+  // otherwise a health check that turns healthy AFTER the operator
+  // gave up goes on to confirm a window whose configuration is no
+  // longer running.
+  bool resolved = false;
+  if (d.pending.armed) {
+    d.pending = PendingConfirm{};
+    resolved = true;
+    d.Persist(req);
+    d.cv.notify_all();
+  }
+  d.Emit(req, label, true,
+         resolved ? "ok (resolved the pending confirm window)" : "ok");
   protocol::Response r;
   r.id = req.id;
-  r.data = EncodeString(std::format("commit_id={}", *applied));
+  r.data = EncodeString(FormatCommitId(*applied));
   return r;
 }
 
@@ -917,7 +1398,7 @@ auto HandleRollbackRescue(Runtime::Impl &d, const protocol::Request &req)
                                        *applied));
   protocol::Response r;
   r.id = req.id;
-  r.data = EncodeString(std::format("commit_id={}", *applied));
+  r.data = EncodeString(FormatCommitId(*applied));
   return r;
 }
 
@@ -1015,8 +1496,8 @@ auto HandleShowCommits(Runtime::Impl &d, const protocol::Request &req)
   r.id = req.id;
   std::string body;
   for (const auto &c : d.history) {
-    body +=
-        std::format("commit_id={} by={} at={}\n", c.id, c.author, c.timestamp);
+    body += FormatCommitLine(CommitLine{c.id, c.author, c.timestamp});
+    body += '\n';
   }
   r.data = EncodeString(body);
   return r;
@@ -1109,7 +1590,7 @@ auto HandleShowCommit(Runtime::Impl &d, const protocol::Request &req)
   // -removed. Adapters colour these markers.
   Config prev_values;
   if (prev) prev_values = prev->candidate.values;
-  std::string body = std::format("commit_id={}\n", *id);
+  std::string body = FormatCommitId(*id) + "\n";
   for (const auto &[k, v] : cur->candidate.values) {
     auto it = prev_values.find(k);
     if (it == prev_values.end()) {
@@ -1147,6 +1628,25 @@ auto HandleShowStatus(Runtime::Impl &d, const protocol::Request &req)
         "confirm_pending=yes\nconfirm_commit={}\n"
         "confirm_seconds_remaining={}\nconfirm_rollback_to={}\n",
         d.pending.pending_commit, remaining_s, d.pending.rollback_to);
+    // What is watching this window, and what it last saw. An operator
+    // deciding whether to `confirm` by hand needs the reason, not just
+    // the countdown — "the counter has not moved" and "the unit
+    // failed" call for opposite actions with the same seconds left.
+    if (!d.pending.check.empty()) {
+      txt += std::format(
+          "confirm_check={}\nconfirm_check_state={}\n"
+          "confirm_check_runs={}\n",
+          d.pending.check,
+          d.pending.check_state.empty() ? std::string("not_run")
+                                        : d.pending.check_state,
+          d.pending.check_runs);
+      if (!d.pending.check_detail.empty()) {
+        txt += std::format("confirm_check_detail={}\n",
+                           d.pending.check_detail);
+      }
+    } else {
+      txt += "confirm_check=<none — operator confirms>\n";
+    }
   } else {
     txt += "confirm_pending=no\n";
   }
@@ -1162,10 +1662,116 @@ auto HandleShowStatus(Runtime::Impl &d, const protocol::Request &req)
     if (lock->pid > 0) {
       txt += std::format("lock_pid={}\n", lock->pid);
     }
+    // Three-valued on purpose: "cannot tell" is what a remote client
+    // or a lock with no identity really is, and folding it into
+    // "alive" is what left an operator unable to see whether the
+    // holder was typing or had gone home (docs/EDIT_LOCK.md finding 2).
+    const auto liveness = EditLockHolderLiveness(*lock);
+    txt += std::format("lock_holder_state={}\n",
+                       HolderLivenessWord(liveness));
+    if (lock->client.pid > 0) {
+      txt += std::format("lock_client_pid={}\n", lock->client.pid);
+    }
+    if (!lock->client.host.empty()) {
+      txt += std::format("lock_client_host={}\n", lock->client.host);
+    }
+    if (!lock->editor.empty()) {
+      // The reason a lock can be silent for twenty minutes and be
+      // perfectly healthy.
+      txt += std::format("lock_editor={}\n", lock->editor);
+    }
+    // Idle time is only knowable for a session THIS runtime is
+    // serving; another process's traffic is invisible from here, and
+    // reporting 0 for it would be a measurement nobody made.
+    if (d.active && d.active->id == lock->session_id &&
+        d.active->last_seen_ms > 0) {
+      const auto idle = (NowMs() - d.active->last_seen_ms) / 1000;
+      txt += std::format("lock_idle_s={}\n", idle < 0 ? 0 : idle);
+    } else {
+      txt += "lock_idle_s=<not this session's to measure>\n";
+    }
   } else {
     txt += "lock_holder=<none>\n";
   }
   r.data = EncodeString(txt);
+  return r;
+}
+
+// `clear lock` — release configure mode WITHOUT taking it.
+//
+// `configure force` is the wrong verb for the common case, which is an
+// operator who wants the wedged box back but does not want to start
+// editing right now, and — importantly — is very often the same person
+// whose dead session holds it. It stashes for exactly the same reason
+// force does: the operator forcing the lock must never be asked to
+// destroy their own work to get back in.
+auto HandleClearLock(Runtime::Impl &d, const protocol::Request &req)
+    -> protocol::Response {
+  const std::string label = "clear lock";
+  auto held = CurrentLock(d);
+  if (!held) {
+    d.Emit(req, label, true, "already free");
+    protocol::Response r;
+    r.id = req.id;
+    r.data = EncodeString("cleared=no\nreason=configure mode is free\n");
+    return r;
+  }
+  const auto liveness = EditLockHolderLiveness(*held);
+  const bool ours = d.active && d.active->id == held->session_id;
+  // Releasing a lock whose holder is demonstrably still running is a
+  // decision, not a repair, so it needs the word said out loud.
+  const bool forced = !req.args.empty() && req.args[0] == "force";
+  if (liveness == HolderLiveness::kAlive && !ours && !forced) {
+    d.Emit(req, label, false, "holder alive");
+    return ErrorResponse(
+        req, "holder_alive",
+        std::format("{} still has a running session (session {})",
+                    held->holder, held->session_id),
+        "`clear lock force` releases it anyway; their candidate is "
+        "stashed either way");
+  }
+  std::optional<std::string> stashed;
+  if (ours) {
+    stashed = StashCandidate(d, req, d.active->author, d.active->candidate);
+    d.active.reset();
+  }
+  // Naming the session we read is what makes this safe against a race:
+  // ReleaseEditLock only removes a lock that still has that id, so a
+  // holder who let go and a new one who took it between our read and
+  // our write does not get evicted by mistake.
+  if (!d.state_dir.empty()) {
+    ReleaseEditLock(d.state_dir, held->session_id);
+  }
+  d.Emit(req, label, true,
+         std::format("released {} (session {}, {}){}", held->holder,
+                     held->session_id, HolderLivenessWord(liveness),
+                     stashed ? std::format("; stashed as {}", *stashed)
+                             : std::string()));
+  protocol::Response r;
+  r.id = req.id;
+  std::string body = std::format(
+      "cleared=yes\nprevious_holder={}\nprevious_session={}\n"
+      "holder_state={}\n",
+      held->holder.empty() ? "<unknown>" : held->holder, held->session_id,
+      HolderLivenessWord(liveness));
+  if (stashed) {
+    body += std::format("stashed={}\nrestore=load replace {}\n", *stashed,
+                        *stashed);
+  } else if (ours) {
+    body += "stashed=<nothing to stash>\n";
+  } else if (liveness == HolderLiveness::kGone) {
+    // Nothing can stash what no longer exists. An embedded Runtime
+    // holds its candidate in the operator's own process, so a process
+    // that is gone took the candidate with it — saying otherwise
+    // would be the worse failure.
+    body += "stashed=<gone with that process — an embedded candidate "
+            "is not durable>\n";
+  } else {
+    // The candidate of a session in another process is not ours to
+    // save; that process stashes it when it discovers it lost.
+    body += "stashed=<held by another process; it stashes its own>\n";
+  }
+  r.data = EncodeString(body);
   return r;
 }
 
@@ -1177,6 +1783,9 @@ Runtime::Runtime(ConfigBackend &backend, RuntimeOptions opts)
   impl_->state_dir = std::move(opts.state_dir);
   impl_->config_dir = std::move(opts.config_dir);
   impl_->factory_config = std::move(opts.factory_config);
+  impl_->health = std::move(opts.health);
+  impl_->health_timeout = opts.health_timeout;
+  impl_->health_interval = opts.health_interval;
 
   // Recover durable state if a state dir is configured and holds a
   // prior run. Persisted running/history is the authority (it survives
@@ -1225,6 +1834,26 @@ Runtime::Runtime(ConfigBackend &backend, RuntimeOptions opts)
     AutoRevert(*impl_);
   }
 
+  // A health check does NOT survive the restart, and the box says so.
+  //
+  // Re-running it here was the obvious alternative and it is wrong: a
+  // confd that is crash-looping would hand the configuration crashing
+  // it a fresh chance to be confirmed on every restart. The window is
+  // still armed, the deadline still stands, and `abandoned` is what
+  // `show status` reports until the operator confirms or it lapses.
+  if (impl_->pending.armed && !impl_->pending.check.empty()) {
+    impl_->pending.check_state = "abandoned";
+    impl_->pending.check_detail = std::format(
+        "this daemon restarted while `{}` was watching commit {}; "
+        "nothing is checking it now",
+        impl_->pending.check, impl_->pending.pending_commit);
+    protocol::Request note;
+    note.command = "commit_auto_check";
+    note.user = "confd";
+    impl_->Persist(note);
+    impl_->Emit(note, "commit auto", false, impl_->pending.check_detail);
+  }
+
   impl_->timer = std::thread([d = impl_.get()]() { TimerLoop(*d); });
 }
 
@@ -1235,6 +1864,16 @@ Runtime::~Runtime() {
   }
   impl_->cv.notify_all();
   if (impl_->timer.joinable()) impl_->timer.join();
+  // Health workers, with NO lock held: a worker may be inside a check
+  // and will want `mu` before it can see that we are stopping. `stop`
+  // is what it reads instead, and the script runner kills its child on
+  // it, so this join is bounded by one poll interval rather than by
+  // the check's timeout.
+  for (auto &[done, t] : impl_->health_workers) {
+    (void)done;
+    if (t.joinable()) t.join();
+  }
+  impl_->health_workers.clear();
   // The edit lock dies with the session: a runtime going down must not
   // leave configure mode wedged for the next process. A hard crash
   // skips this, which is what the stale-pid reclaim in AcquireEditLock
@@ -1415,6 +2054,15 @@ auto Runtime::HandleRequest(const protocol::Request &req)
   std::lock_guard<std::mutex> lk(impl_->mu);
   auto &d = *impl_;
 
+  // Anything the holder sends is a sign of life. Recorded here rather
+  // than in each handler so a verb added later cannot forget, and read
+  // back only as the reported idle time — never as grounds to expire a
+  // session (docs/EDIT_LOCK.md finding 2).
+  if (d.active && req.session_id.value_or("") == d.active->id) {
+    d.active->last_seen_ms = NowMs();
+  }
+
+  if (req.command == "clear_lock") return HandleClearLock(d, req);
   if (req.command == "configure") {
     return HandleConfigure(d, req, /*force=*/false);
   }
@@ -1427,6 +2075,7 @@ auto Runtime::HandleRequest(const protocol::Request &req)
   if (req.command == "commit_confirmed") {
     return HandleCommitConfirmed(d, req);
   }
+  if (req.command == "commit_auto") return HandleCommitAuto(d, req);
   if (req.command == "confirm") return HandleConfirm(d, req);
   if (req.command == "rollback") {
     const std::string mode =

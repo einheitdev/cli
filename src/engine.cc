@@ -13,6 +13,8 @@
 #include <vector>
 
 #include "einheit/cli/audit.h"
+#include "einheit/cli/confd/configure_reply.h"
+#include "einheit/cli/confd/edit_lock.h"
 
 namespace einheit::cli::engine {
 namespace {
@@ -22,13 +24,21 @@ auto MakeError(EngineError code, std::string message) -> Error<EngineError> {
 }
 
 // Extract the daemon-issued session id out of a configure/commit
-// Response. The framework runtime encodes it in the `data` blob — any
-// non-empty string there is accepted as the id. Adapters with richer
-// response shapes decode via their own renderers.
+// Response. The framework runtime encodes it in the `data` blob;
+// adapters with richer response shapes decode via their own renderers.
+//
+// The id is the FIRST LINE. A forced takeover has more to say than the
+// id — whose session it displaced and where their candidate was
+// stashed — and it says it on the lines after, so a session id must
+// stop at the newline. Taking the whole blob would thread
+// "confd-123-4\n!stashed=…" into every subsequent request as the
+// session id, and every one of them would be refused as not the
+// holder's.
 auto ExtractSessionId(const std::vector<std::uint8_t> &bytes)
     -> std::optional<std::string> {
-  if (bytes.empty()) return std::nullopt;
-  return std::string(bytes.begin(), bytes.end());
+  auto id = confd::SessionIdOf(bytes);
+  if (id.empty()) return std::nullopt;
+  return id;
 }
 
 // Fold a successful lifecycle response back into session state. Kept
@@ -76,6 +86,19 @@ auto BuildRequest(const Context &ctx, const ParsedCommand &parsed)
   audit::StampIdentity(ctx.caller, req.user, req.role);
   if (parsed.spec->requires_session && ctx.session && ctx.session->session_id) {
     req.session_id = *ctx.session->session_id;
+  }
+  // Tell the daemon which process is actually holding configure mode.
+  // Without this a standalone confd writes its OWN pid into the edit
+  // lock, and a lock whose pid is the daemon's is alive by definition —
+  // so a client that dies mid-session (the dropped SSH connection, the
+  // common case) wedges configure mode until somebody forces it.
+  // Sent only on the two verbs that acquire the lock; every other
+  // request identifies itself by session id.
+  if (req.command == "configure" || req.command == "configure_force") {
+    const auto me = confd::SelfClientIdentity();
+    req.flags["client_pid"] = std::to_string(me.pid);
+    req.flags["client_start"] = std::to_string(me.start_ticks);
+    req.flags["client_host"] = me.host;
   }
   return req;
 }

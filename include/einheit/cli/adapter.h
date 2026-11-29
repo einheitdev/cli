@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "einheit/cli/command_tree.h"
+#include "einheit/cli/history_explorer.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/schema.h"
 
@@ -58,6 +59,17 @@ class ProductAdapter {
 
   /// Commands this adapter contributes to the tree.
   virtual auto Commands() const -> std::vector<CommandSpec> = 0;
+
+  /// Which verbs the history explorer may use to reach this
+  /// product's commit records, and how to read the listing they
+  /// return. The default is confd's own surface, which is right for
+  /// every product that registers the config globals unchanged; a
+  /// product that renames or reshapes them overrides it rather than
+  /// leaving the browser to send verbs its daemon does not have.
+  /// @returns The product's commit surface.
+  virtual auto GetCommitSurface() const -> explorer::CommitSurface {
+    return {};
+  }
 
   /// Render a Response for a command. Adapter decodes the MessagePack
   /// `data` blob and writes output via the renderer.

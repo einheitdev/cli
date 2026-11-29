@@ -50,8 +50,8 @@ TEST(History, AppendRoundTrip) {
   auto reloaded = Load("tester", d.Path());
   ASSERT_TRUE(reloaded.has_value());
   ASSERT_EQ(reloaded->entries.size(), 2u);
-  EXPECT_EQ(reloaded->entries[0], "show tunnels");
-  EXPECT_EQ(reloaded->entries[1], "configure");
+  EXPECT_EQ(reloaded->entries[0].command, "show tunnels");
+  EXPECT_EQ(reloaded->entries[1].command, "configure");
 }
 
 TEST(History, RotatesWhenOverMax) {
@@ -65,8 +65,8 @@ TEST(History, RotatesWhenOverMax) {
   }
   // Only the last 3 entries should remain in-memory.
   ASSERT_EQ(h->entries.size(), 3u);
-  EXPECT_EQ(h->entries.front(), "cmd-2");
-  EXPECT_EQ(h->entries.back(), "cmd-4");
+  EXPECT_EQ(h->entries.front().command, "cmd-2");
+  EXPECT_EQ(h->entries.back().command, "cmd-4");
 }
 
 TEST(Aliases, LoadsAndExpands) {

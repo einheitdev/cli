@@ -125,6 +125,31 @@ auto Parse(const CommandTree &tree,
     // Fuzzy-match the first token against known verbs for a hint.
     std::string message = "no matching command";
     if (!tokens.empty()) {
+      // A real verb with a noun nobody registered — `set frobnicate`,
+      // or a verb that used to take a bare argument and no longer
+      // does. Listing what the verb *does* take is the answer; a
+      // fuzzy suggestion of the verb they already typed is not.
+      std::vector<std::string> under;
+      for (const auto &[path, _] : tree.by_path) {
+        std::istringstream iss(path);
+        std::string first;
+        if (!(iss >> first)) continue;
+        if (first != tokens[0]) continue;
+        if (path == tokens[0]) continue;
+        under.push_back(path);
+      }
+      if (!under.empty()) {
+        std::sort(under.begin(), under.end());
+        std::string options;
+        for (std::size_t i = 0; i < under.size(); ++i) {
+          if (i > 0) options += ", ";
+          options += under[i];
+        }
+        return std::unexpected(MakeError(
+            CommandTreeError::UnknownCommand,
+            std::format("no matching command — `{}` takes: {}",
+                        tokens[0], options)));
+      }
       std::vector<std::string> verbs;
       verbs.reserve(tree.by_path.size());
       for (const auto &[path, _] : tree.by_path) {

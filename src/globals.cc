@@ -21,6 +21,22 @@ auto Make(std::string path, std::string wire, std::string help,
   return s;
 }
 
+// Mark a verb as one whose successful reply carries a commit id, so
+// the history journal records the commit it produced.
+auto MakesCommit(CommandSpec s) -> CommandSpec {
+  s.produces_commit = true;
+  return s;
+}
+
+// A verb whose trailing arguments are a phrase of unknown length. Only
+// for verbs that carry another grammar inside their own — `commit auto
+// 5 counter wan_total increasing` is one command, and the check is
+// three words this tree has no business counting.
+auto Variadic(CommandSpec s) -> CommandSpec {
+  s.variadic = true;
+  return s;
+}
+
 auto WithArg(CommandSpec s, std::string name, std::string help,
              bool required = true) -> CommandSpec {
   ArgSpec a;
@@ -63,10 +79,43 @@ auto RegisterCoreGlobals(CommandTree &tree)
       Make("macro list", "", "List saved macros"),
       Make("macro show", "", "Show the commands in a saved macro"),
       Make("macro delete", "", "Remove a saved macro"),
+      // Framework-local: describes the adapter's schema without
+      // contacting the daemon. Core rather than config: it is
+      // read-only introspection, and every product has a schema (the
+      // framework guarantees a non-null one) whether or not it can
+      // hold a candidate. It used to travel with the candidate verbs,
+      // so a product that opted out of `set`/`commit` also lost the
+      // one command that says what its own keys are.
+      Make("show schema", "",
+           "List every configurable path with type + help"),
       Make("help", "", "Show help for a command or topic"),
+      // `?` is what an operator types first, and the shell used to
+      // answer "no matching command" — the one answer that reads as
+      // "you are using this wrong" at the exact moment they are
+      // asking what the right way is.
+      Make("?", "", "Show help for a command or topic (same as "
+                    "`help`)"),
       Make("exit", "", "Exit the shell"),
       Make("quit", "", "Exit the shell"),
-      Make("history", "", "Show the current user's command history"),
+      WithArg(Make("history", "",
+                   "Show this user's command history: when, mode, "
+                   "and the commit each config command produced"),
+              "count", "Show only the last <count> entries",
+              /*required=*/false),
+      // Full-screen browser. Separate path rather than a flag on
+      // `history` so `?` and TAB show it to an operator who does not
+      // already know it exists — the deployment rehearsal found that
+      // a surface nobody can discover is a surface nobody uses.
+      Make("history explore", "",
+           "Browse history full-screen: filter to config commands, "
+           "jump to a commit's diff, roll back to before it"),
+      WithArg(WithArg(Make("history replay", "",
+                           "Re-send a run of recorded commands into "
+                           "a fresh candidate (nothing is committed)",
+                           RoleGate::AdminOnly),
+                      "from", "First history id to replay"),
+              "to", "Last history id (defaults to <from>)",
+              /*required=*/false),
       Make("alias", "",
            "List aliases; `alias <name> <expansion...>` to define, "
            "`alias delete <name>` to remove. Persists to "
@@ -119,29 +168,55 @@ auto RegisterConfigGlobals(CommandTree &tree)
       WithArg(Make("show commit", "show_commit",
                    "Show a single commit by id"),
               "id", "Commit id from `show commits`"),
-      // Framework-local: describes the adapter's schema without
-      // contacting the daemon.
-      Make("show schema", "",
-           "List every configurable path with type + help"),
       Make("configure", "configure",
            "Enter configure mode and open a candidate session",
            RoleGate::AdminOnly),
       // Edit-lock escape hatch. Distinct wire verb so `force` survives
-      // path-token stripping, and admin-only because it discards
-      // another operator's candidate.
+      // path-token stripping, and admin-only because it ends another
+      // operator's session.
       Make("configure force", "configure_force",
-           "Take configure mode from another session, discarding its "
-           "candidate",
+           "Take configure mode from another session; their candidate "
+           "is stashed, never discarded",
            RoleGate::AdminOnly),
-      Make("commit", "commit", "Apply the candidate configuration",
-           RoleGate::AdminOnly, true),
+      // Free configure mode WITHOUT taking it. `configure force` is
+      // the wrong verb for the common case, which is an operator whose
+      // SSH connection dropped wanting the box back — and who is very
+      // often the same person whose dead session holds the lock. Their
+      // candidate is stashed either way, so getting back in never
+      // costs them their own work.
+      WithArg(Make("clear lock", "clear_lock",
+                   "Release configure mode without taking it; a holder "
+                   "that is still running needs `force`",
+                   RoleGate::AdminOnly),
+              "force", "Release even a holder that is still running",
+              /*required=*/false),
+      MakesCommit(Make("commit", "commit",
+                       "Apply the candidate configuration",
+                       RoleGate::AdminOnly, true)),
       // commit-confirmed: apply AND arm a server-side auto-revert timer.
       // The anti-lockout feature — if `confirm` doesn't arrive within
       // the window, confd rolls back automatically.
-      WithArg(Make("commit confirmed", "commit_confirmed",
-                   "Apply, then auto-revert unless confirmed in time",
-                   RoleGate::AdminOnly, true),
+      WithArg(MakesCommit(Make(
+                  "commit confirmed", "commit_confirmed",
+                  "Apply, then auto-revert unless confirmed in time",
+                  RoleGate::AdminOnly, true)),
               "minutes", "Minutes to wait for `confirm`"),
+      // Health-gated commit: the same window, with a second source of
+      // confirmation — the box itself. Only a HEALTHY verdict confirms;
+      // a check that fails, hangs, crashes or cannot be run leaves the
+      // deadline exactly where `commit confirmed` would have left it,
+      // and the timer does the rollback. The operator override stays in
+      // both directions: `confirm` early, `rollback` now.
+      Variadic(WithArg(
+          WithArg(MakesCommit(Make(
+                      "commit auto", "commit_auto",
+                      "Apply, then let a health check confirm — or "
+                      "auto-revert if it never says the box is healthy",
+                      RoleGate::AdminOnly, true)),
+                  "minutes", "Minutes to wait for a healthy verdict"),
+          "check",
+          "The health check, e.g. `counter wan_total increasing` or "
+          "`script /usr/local/bin/healthy.sh`")),
       // Confirm an outstanding commit-confirmed window. No session
       // required — you reconnect after being locked out and confirm.
       Make("confirm", "confirm",
@@ -155,21 +230,24 @@ auto RegisterConfigGlobals(CommandTree &tree)
       // strips path tokens that don't correspond to argument
       // slots, so otherwise both arrive as `rollback` with
       // empty args.
-      Make("rollback previous", "rollback_previous",
-           "Roll back to the previous commit", RoleGate::AdminOnly),
+      MakesCommit(Make("rollback previous", "rollback_previous",
+                       "Roll back to the previous commit",
+                       RoleGate::AdminOnly)),
       // Rescue config (Junos parity). Applies immediately like the
       // other rollback verbs rather than staging a candidate — it is
       // the verb an operator reaches for when the box is broken.
       // `save rescue` writes the slot; "rescue" is a reserved config
       // name, not a separate save verb.
-      Make("rollback rescue", "rollback_rescue",
-           "Restore the saved rescue configuration and commit it",
-           RoleGate::AdminOnly),
+      MakesCommit(Make(
+          "rollback rescue", "rollback_rescue",
+          "Restore the saved rescue configuration and commit it",
+          RoleGate::AdminOnly)),
       // Roll back to a specific committed revision by id. Distinct wire
       // verb so the id survives path-token stripping.
-      WithArg(Make("rollback to", "rollback_to",
-                   "Re-apply a specific committed revision",
-                   RoleGate::AdminOnly),
+      WithArg(MakesCommit(Make("rollback to", "rollback_to",
+                               "Re-apply a specific committed "
+                               "revision",
+                               RoleGate::AdminOnly)),
               "id", "Commit id from `show commits`"),
       WithArg(WithArg(Make("set", "set",
                            "Set a candidate-config value at a "

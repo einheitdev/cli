@@ -100,9 +100,13 @@ TEST(Globals, ConfigVerbsAreOptIn) {
   for (const auto *p :
        {"set", "delete", "commit", "commit confirmed", "confirm",
         "configure", "rollback candidate", "rollback previous",
-        "rollback to", "show config", "show commits", "show schema"}) {
+        "rollback to", "show config", "show commits"}) {
     EXPECT_EQ(tree.by_path.find(p), tree.by_path.end()) << p;
   }
+  // `show schema` is core, not config. It is read-only introspection
+  // over a schema every product has, and a product that cannot hold a
+  // candidate should still be able to say what its own keys are.
+  EXPECT_NE(tree.by_path.find("show schema"), tree.by_path.end());
 }
 
 // The default options overload registers both families — identical to
@@ -124,6 +128,22 @@ TEST(Globals, CoreAndConfigDoNotOverlap) {
   ASSERT_TRUE(RegisterCoreGlobals(tree).has_value());
   // Registering config on top must succeed (no duplicate paths).
   EXPECT_TRUE(RegisterConfigGlobals(tree).has_value());
+}
+
+
+// `?` is what an operator types first. It used to resolve to nothing,
+// and the shell answered "no matching command" — the least helpful
+// possible reply to somebody asking for help.
+TEST(Globals, QuestionMarkIsRegisteredAsHelp) {
+  CommandTree tree;
+  ASSERT_TRUE(RegisterCoreGlobals(tree).has_value());
+  auto it = tree.by_path.find("?");
+  ASSERT_NE(it, tree.by_path.end());
+  // Framework-local, like `help` itself: the shell answers it.
+  EXPECT_TRUE(it->second.wire_command.empty());
+  auto parsed = Parse(tree, {"?"}, RoleGate::AnyAuthenticated);
+  ASSERT_TRUE(parsed.has_value()) << parsed.error().message;
+  EXPECT_EQ(parsed->spec->path, "?");
 }
 
 }  // namespace einheit::cli

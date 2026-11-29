@@ -29,6 +29,11 @@ config:
     type: string
     help: "Notification address for alerts"
 
+  unlock_code:
+    type: string
+    secret: true
+    help: "Credential this box unlocks with"
+
   management_network:
     type: cidr
     help: "CIDR that may reach the management port"
