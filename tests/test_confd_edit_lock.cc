@@ -14,6 +14,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <optional>
@@ -188,6 +189,37 @@ TEST(EditLock, UnknownPidCountsAsAlive) {
   EXPECT_TRUE(EditLockHolderAlive(MakeLock("who", "s", 0)));
   EXPECT_FALSE(EditLockHolderAlive(MakeLock("ghost", "s", DeadPid())));
   EXPECT_TRUE(EditLockHolderAlive(MakeLock("us", "s", ::getpid())));
+}
+
+TEST(EditLock, AZombieHolderIsGoneNotAlive) {
+  // kill(pid, 0) succeeds on a zombie, so a holder that was killed but
+  // not yet reaped used to read as alive -- forever, in a container
+  // whose pid 1 never reaps. That is what failed PtyEditLock on GitHub.
+  const pid_t child = ::fork();
+  ASSERT_GE(child, 0);
+  if (child == 0) ::_exit(0);
+  // Deliberately not reaped yet: wait until the kernel marks it Z.
+  for (int i = 0; i < 200; ++i) {
+    std::ifstream f(std::format("/proc/{}/stat", child));
+    std::string line;
+    std::getline(f, line);
+    const auto close = line.rfind(')');
+    if (close != std::string::npos && close + 2 < line.size() &&
+        line[close + 2] == 'Z') {
+      break;
+    }
+    ::usleep(5000);
+  }
+  EXPECT_FALSE(EditLockHolderAlive(MakeLock("zombie", "s", child)));
+  TempDir dir("zombie");
+  ASSERT_TRUE(AcquireEditLock(dir.str(), MakeLock("zombie", "s-z", child),
+                              false)
+                  .has_value());
+  auto taken = AcquireEditLock(
+      dir.str(), MakeLock("bob", "s-2", ::getpid()), /*force=*/false);
+  ASSERT_TRUE(taken.has_value());
+  ASSERT_TRUE(taken->reclaimed_from.has_value());
+  ::waitpid(child, nullptr, 0);
 }
 
 TEST(EditLock, ReacquiringOwnSessionRefreshes) {

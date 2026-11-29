@@ -187,13 +187,33 @@ auto HeldMessage(const EditLock &lock, HolderLiveness liveness)
             "from here");
 }
 
+// The state letter from /proc/<pid>/stat (R, S, Z, ...), or 0.
+auto ProcessStateLetter(std::int64_t pid) -> char {
+  std::ifstream f(std::format("/proc/{}/stat", pid));
+  std::string line;
+  if (!f.is_open() || !std::getline(f, line)) return 0;
+  // The name in field 2 may contain ')', so split at the LAST one.
+  const auto close = line.rfind(')');
+  if (close == std::string::npos || close + 2 >= line.size()) return 0;
+  return line[close + 2];
+}
+
 // Does a pid exist at all, without regard to who owns it?
+//
+// A zombie does not count. kill(pid, 0) succeeds on one, so a holder
+// that was killed but not yet reaped read as alive -- forever, in a
+// container whose pid 1 never reaps (`tail -f /dev/null`, which is what
+// a GitHub job container runs). A zombie holds no session and no
+// candidate; the lock it names is free.
 auto PidExists(std::int64_t pid) -> bool {
   if (pid <= 0) return false;
   if (pid == static_cast<std::int64_t>(::getpid())) return true;
-  if (::kill(static_cast<pid_t>(pid), 0) == 0) return true;
+  if (::kill(static_cast<pid_t>(pid), 0) != 0 && errno != EPERM) {
+    return false;
+  }
   // EPERM means the process exists but belongs to another user.
-  return errno == EPERM;
+  const char state = ProcessStateLetter(pid);
+  return state != 'Z' && state != 'X';
 }
 
 }  // namespace
