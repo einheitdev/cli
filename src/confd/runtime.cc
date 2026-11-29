@@ -1039,17 +1039,21 @@ auto HandleShowBoot(Runtime::Impl &d, const protocol::Request &req)
     -> protocol::Response {
   protocol::Response r;
   r.id = req.id;
-  std::optional<BootReport> rep;
+  std::optional<BootReport> rep = d.last_boot_report;
   if (!d.state_dir.empty()) {
     if (auto loaded = LoadBootReport(d.state_dir);
         loaded && loaded->has_value()) {
       rep = **loaded;
+    } else if (!loaded) {
+      return ErrorResponse(req, "boot_report", loaded.error().message);
     }
   }
-  if (!rep) rep = d.last_boot_report;
 
   std::string body;
-  if (rep->timestamp.empty()) {
+  // No report at all is the normal state of any box where boot-restore
+  // has never run, every container included. It must be answered, not
+  // dereferenced.
+  if (!rep || rep->timestamp.empty()) {
     // Distinguished from a healthy boot on purpose. No report at all
     // means the boot apply has never run on this box.
     body += "have_report=false\n";

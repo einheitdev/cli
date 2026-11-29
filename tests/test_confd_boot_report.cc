@@ -456,5 +456,37 @@ TEST(ShowSystemBoot, WorksWithoutAStateDirectory) {
   EXPECT_NE(after.find("outcome=ok"), std::string::npos) << after;
 }
 
+// ── show boot ───────────────────────────────────────────────────
+
+TEST(ShowBoot, NoReportOnAFreshStateDirIsAnswerNotACrash) {
+  // Every box where boot-restore never ran, every container included.
+  // This dereferenced an empty optional and took confd down.
+  Fixture f("show_boot_none");
+  f.Start();
+  auto r = f.rt->HandleRequest(Req("show_boot"));
+  ASSERT_TRUE(Ok(r));
+  EXPECT_EQ(Body(r), "have_report=false\n");
+}
+
+TEST(ShowBoot, NoReportWithoutAStateDirIsAnswerNotACrash) {
+  MemoryBackend backend(TestSchema());
+  Runtime rt(backend, {});
+  auto r = rt.HandleRequest(Req("show_boot"));
+  ASSERT_TRUE(Ok(r));
+  EXPECT_EQ(Body(r), "have_report=false\n");
+}
+
+TEST(ShowBoot, ReportsARestoreOnceOneHasRun) {
+  Fixture f("show_boot_ok");
+  f.Start();
+  f.Commit("name", "sw-1");
+  f.Reboot();
+  ASSERT_TRUE(f.rt->ApplyRunningAtBoot().has_value());
+  const auto body = Body(f.rt->HandleRequest(Req("show_boot")));
+  EXPECT_NE(body.find("have_report=true"), std::string::npos) << body;
+  EXPECT_NE(body.find("stale=false"), std::string::npos) << body;
+  EXPECT_NE(body.find("ok=true"), std::string::npos) << body;
+}
+
 }  // namespace
 }  // namespace einheit::cli::confd
