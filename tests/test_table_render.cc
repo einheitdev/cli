@@ -324,6 +324,26 @@ TEST(TableWidth, ClippingIsAnnouncedWhenItCannotBeAvoided) {
   EXPECT_NE(text.find("values are clipped"), std::string::npos) << text;
 }
 
+TEST(TableWidth, TheClippingNoteFitsTheWidthItApologisesFor) {
+  // The note was one line of about 85 columns, so on a 40-column
+  // terminal the apology for clipping was itself the widest thing on
+  // screen, and was clipped.
+  std::ostringstream out;
+  Render(WideTable(), out, PlainCaps(40));
+  const auto text = out.str();
+  EXPECT_NE(text.find("clipped"), std::string::npos) << text;
+  std::istringstream lines(text);
+  std::string line;
+  while (std::getline(lines, line)) {
+    if (line.find("note:") == std::string::npos &&
+        line.find("Widen") == std::string::npos &&
+        line.find("json") == std::string::npos) {
+      continue;
+    }
+    EXPECT_LE(MaxLineColumns(line), 40u) << text;
+  }
+}
+
 TEST(TableWidth, DroppingLowPriorityColumnsStillCountsAsFitting) {
   Table t;
   AddColumn(t, "MAC", Align::Left, Priority::High);

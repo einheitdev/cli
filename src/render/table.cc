@@ -381,31 +381,29 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
   Render(screen, element);
   out << ScreenText(screen, caps) << '\n';
 
-  // Say when the reader is not seeing everything. A description that
-  // loses its tail is ordinary and needs no announcement, but a
-  // terminal too narrow for the identifying columns cuts a MAC or an
-  // address mid-value, and a half-printed identifier is worse than no
-  // table at all -- it looks like data.
-  std::size_t rigid_demand = 0;
-  {
-    const auto widths_all = ColumnWidthsFor(t, caps, visible);
-    for (std::size_t i = 0; i + 1 < visible.size(); ++i) {
-      rigid_demand += widths_all[i] + 2;
-    }
-    if (!visible.empty()) rigid_demand += visible.size() - 1;
-  }
-  const bool columns_clipped = rigid_demand + 2 > budget;
+  // Say when the reader is not seeing everything: whenever what is
+  // left still needs more columns than it was given, and so some cell
+  // was cut. That includes the last, flexible column. A type cut to
+  // `enum {tra…` reads as a complete if odd value, and a stranger has
+  // no way to know otherwise, so any truncation the reader cannot see
+  // is announced rather than only a cut identifier.
+  const bool columns_clipped =
+      TotalRenderedWidth(ColumnWidthsFor(t, caps, visible)) > budget;
   const std::size_t dropped = t.columns.size() - visible.size();
   if (columns_clipped || dropped > 0) {
-    out << "  note: ";
+    std::string note = "note: ";
     if (columns_clipped) {
-      out << "terminal too narrow — values are clipped";
-      if (dropped > 0) out << "; ";
+      note += "terminal too narrow — values are clipped";
+      if (dropped > 0) note += "; ";
     }
     if (dropped > 0) {
-      out << dropped << " column(s) hidden";
+      note += std::format("{} column(s) hidden", dropped);
     }
-    out << ". Widen the terminal or use --format json.\n";
+    note += ". Widen the terminal or use --format json.";
+    // Wrapped to the same budget as the table: a one-line apology
+    // twice as wide as the terminal it apologises to is clipped too.
+    const std::size_t note_w = budget > 4 ? budget - 2 : 2;
+    for (const auto &l : WrapText(note, note_w)) out << "  " << l << '\n';
   }
 }
 
