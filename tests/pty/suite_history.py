@@ -255,7 +255,10 @@ def the_explorer_opens_filters_and_leaves(s):
   try:
     _seed(cli)
     cli.run("show env")
-    out = cli.send("history explore\r", 2.0)
+    # Wait for the title, not for a pause in the output: a slow first
+    # frame (ASan, a loaded CI runner) read as silence after 0.15 s, so
+    # the check saw a blank screen and failed two runs in three.
+    out = cli.send("history explore\r", 12.0, expect="history —")
     s.check("the browser draws the history", "history —" in plain(out),
             out)
     s.check("and lists a command", "set hostname alpha" in plain(out),
@@ -286,7 +289,7 @@ def the_explorer_shows_the_commit_diff_confd_rendered(s):
     cli.run("configure")
     cli.run("set hostname bravo")
     cli.run("commit", 1.5)
-    cli.send("history explore\r", 2.0)
+    cli.send("history explore\r", 12.0, expect="history —")
     grid = cli.send("K", 1.0)  # commits only
     s.check("`K` filters to entries that produced a commit",
             "filter: commits" in plain(grid), grid)
@@ -305,7 +308,7 @@ def the_explorer_names_the_commit_before_the_selection(s):
     cli.run("configure")
     cli.run("set hostname bravo")
     cli.run("commit", 1.5)
-    cli.send("history explore\r", 2.0)
+    cli.send("history explore\r", 12.0, expect="history —")
     cli.send("K", 1.0)
     out = cli.send("\x1b[B", 1.0)  # down to the SECOND commit
     s.check("the status line names the preceding commit as the "
@@ -320,7 +323,7 @@ def the_explorer_refuses_a_rollback_it_cannot_target(s):
   cli = _shell()
   try:
     _seed(cli, "alpha")  # the FIRST commit — nothing precedes it
-    cli.send("history explore\r", 2.0)
+    cli.send("history explore\r", 12.0, expect="history —")
     cli.send("K", 1.0)
     out = cli.send("r", 1.5)
     s.check("rolling back before the first commit is refused",
@@ -342,7 +345,7 @@ def the_explorer_rolls_back_to_before_the_selected_command(s):
     before = plain(cli.run("show config", 1.5))
     s.check("the box is on the second commit", "bravo" in before,
             before)
-    cli.send("history explore\r", 2.0)
+    cli.send("history explore\r", 12.0, expect="history —")
     cli.send("K", 1.0)
     cli.send("\x1b[B", 1.0)  # the second commit
     out = cli.send("r", 2.0)
