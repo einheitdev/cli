@@ -5,9 +5,12 @@
 /// semantics, column-drop behaviour — rather than exact strings.
 // Copyright (c) 2026 Einheit Networks
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <sstream>
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -59,6 +62,49 @@ auto PipedUnicodeCaps(std::uint16_t width) -> TerminalCaps {
   c.unicode = true;
   return c;
 }
+
+// The text of every line, with the box border characters and the
+// surrounding padding removed, joined by single spaces. Lets a test
+// ask whether a wrapped sentence survived whole.
+auto Unboxed(const std::string &s) -> std::string {
+  std::string out;
+  std::istringstream in(s);
+  std::string line;
+  while (std::getline(in, line)) {
+    for (const char *glyph : {"\u2502", "\u256d", "\u256e", "\u2570",
+                              "\u256f", "\u2500"}) {
+      for (auto p = line.find(glyph); p != std::string::npos;
+           p = line.find(glyph)) {
+        line.erase(p, std::string(glyph).size());
+      }
+    }
+    const auto b = line.find_first_not_of(' ');
+    if (b == std::string::npos) continue;
+    const auto e = line.find_last_not_of(' ');
+    if (!out.empty()) out += ' ';
+    out += line.substr(b, e - b + 1);
+  }
+  return out;
+}
+
+auto MaxLineColumns(const std::string &s) -> std::size_t {
+  std::size_t best = 0;
+  std::istringstream in(s);
+  std::string line;
+  while (std::getline(in, line)) {
+    std::size_t n = 0;
+    for (const char c : line) {
+      if ((static_cast<unsigned char>(c) & 0xc0) != 0x80) ++n;
+    }
+    best = std::max(best, n);
+  }
+  return best;
+}
+
+const char kLongHint[] =
+    "this interface has no hardware address yet; bring the link up "
+    "with `set interfaces eth1 enable true`, commit, and run "
+    "`show interfaces` again once the carrier is detected";
 
 }  // namespace
 
@@ -156,6 +202,69 @@ TEST(TableRender, ColourOnStillUsesPlainNewlines) {
   Render(t, oss, ColorCaps(120));
   EXPECT_EQ(oss.str().find('\r'), std::string::npos);
   EXPECT_NE(oss.str().find('\x1b'), std::string::npos);
+}
+
+// ── WrapText ────────────────────────────────────────────────────
+
+TEST(WrapText, BreaksOnSpacesWithinTheWidth) {
+  const auto lines = WrapText("the quick brown fox jumps", 10);
+  const std::vector<std::string> want = {"the quick", "brown fox",
+                                         "jumps"};
+  EXPECT_EQ(lines, want);
+}
+
+TEST(WrapText, SplitsAWordWiderThanTheLine) {
+  const auto lines = WrapText("see /var/lib/einheit/state", 8);
+  const std::vector<std::string> want = {"see", "/var/lib", "/einheit",
+                                         "/state"};
+  EXPECT_EQ(lines, want);
+}
+
+TEST(WrapText, KeepsEmbeddedNewlinesAndCountsCodePoints) {
+  // The em dash is three bytes and one column.
+  const auto lines = WrapText("a \u2014 b\nc", 5);
+  const std::vector<std::string> want = {"a \u2014 b", "c"};
+  EXPECT_EQ(lines, want);
+}
+
+TEST(WrapText, EmptyIsOneEmptyLine) {
+  EXPECT_EQ(WrapText("", 10), std::vector<std::string>{""});
+}
+
+// ── RenderError ─────────────────────────────────────────────────
+
+TEST(RenderError, LongHintAppearsInFullAtDefaultWidth) {
+  // The hint was cut at the 80th column: `...has no hardware ad│`.
+  std::ostringstream oss;
+  Renderer r(oss, PipedUnicodeCaps(80));
+  RenderError("no_hwaddr", "eth1 cannot be shown", kLongHint, r);
+  const auto s = oss.str();
+  EXPECT_NE(Unboxed(s).find(kLongHint), std::string::npos) << s;
+  EXPECT_LE(MaxLineColumns(s), 80u) << s;
+}
+
+TEST(RenderError, LongMessageWrapsToANarrowWidth) {
+  const std::string msg(
+      "the candidate configuration references interface eth7, which "
+      "this box does not have");
+  std::ostringstream oss;
+  Renderer r(oss, PipedUnicodeCaps(40));
+  RenderError("bad_ref", msg, "", r);
+  const auto s = oss.str();
+  EXPECT_NE(Unboxed(s).find(msg), std::string::npos) << s;
+  EXPECT_LE(MaxLineColumns(s), 40u) << s;
+  EXPECT_EQ(s.find("hint:"), std::string::npos) << s;
+}
+
+TEST(RenderError, RespectsAWideConfiguredWidth) {
+  // `--width 220`: the whole hint fits on one line, so it gets one.
+  std::ostringstream oss;
+  Renderer r(oss, PipedUnicodeCaps(220));
+  RenderError("no_hwaddr", "eth1 cannot be shown", kLongHint, r);
+  const auto s = oss.str();
+  EXPECT_NE(s.find(std::string("hint: ") + kLongHint), std::string::npos)
+      << s;
+  EXPECT_LE(MaxLineColumns(s), 220u) << s;
 }
 
 TEST(RenderError, PlainBoxCarriesNoEscapes) {

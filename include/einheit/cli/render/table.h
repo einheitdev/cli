@@ -6,6 +6,7 @@
 #ifndef INCLUDE_EINHEIT_CLI_RENDER_TABLE_H_
 #define INCLUDE_EINHEIT_CLI_RENDER_TABLE_H_
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <ostream>
@@ -115,10 +116,21 @@ auto RenderFormatted(const Table &t, Renderer &renderer) -> void;
 auto ClearScreen(std::ostream &out, const TerminalCaps &caps)
     -> void;
 
+/// Word-wrap prose to a column budget. Splits on spaces and on
+/// embedded newlines; a single word wider than the budget is broken
+/// mid-word rather than allowed to run off the edge. Width is counted
+/// in UTF-8 code points.
+/// @param text Text to wrap.
+/// @param width Maximum columns per line; 0 is treated as 1.
+/// @returns One entry per output line, never empty.
+auto WrapText(const std::string &text, std::size_t width)
+    -> std::vector<std::string>;
+
 /// Render a daemon error as a bordered red FTXUI box showing code +
 /// message + optional hint. Used by every adapter's RenderResponse
 /// when Response::error is populated; keeps error styling consistent
-/// across products.
+/// across products. Message and hint wrap to `caps.width` rather than
+/// being clipped.
 /// @param code Machine-readable error code.
 /// @param message Human-readable message.
 /// @param hint Optional hint text; empty string omits the line.

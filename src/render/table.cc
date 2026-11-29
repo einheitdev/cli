@@ -321,6 +321,28 @@ auto ScreenText(const ftxui::Screen &screen, const TerminalCaps &caps)
   return out;
 }
 
+// Display columns of a UTF-8 string, counted as code points. Close
+// enough for the prose in an error box, which is what it measures.
+auto Columns(const std::string &s) -> std::size_t {
+  std::size_t n = 0;
+  for (const char c : s) {
+    if ((static_cast<unsigned char>(c) & 0xc0) != 0x80) ++n;
+  }
+  return n;
+}
+
+// Byte offset just past the first `cols` code points of `s`.
+auto PrefixBytes(const std::string &s, std::size_t cols) -> std::size_t {
+  std::size_t seen = 0;
+  for (std::size_t i = 0; i < s.size(); ++i) {
+    if ((static_cast<unsigned char>(s[i]) & 0xc0) != 0x80) {
+      if (seen == cols) return i;
+      ++seen;
+    }
+  }
+  return s.size();
+}
+
 auto RenderViaFtxui(const Table &t, std::ostream &out,
                     const TerminalCaps &caps, const Theme &theme)
     -> void {
@@ -509,6 +531,60 @@ auto RenderSet(const Table &t, std::ostream &out) -> void {
 
 }  // namespace
 
+auto WrapText(const std::string &text, std::size_t width)
+    -> std::vector<std::string> {
+  if (width == 0) width = 1;
+  std::vector<std::string> lines;
+  std::size_t start = 0;
+  while (true) {
+    const std::size_t nl = text.find('\n', start);
+    const std::string para = text.substr(
+        start, nl == std::string::npos ? std::string::npos : nl - start);
+    std::string line;
+    std::size_t line_cols = 0;
+    std::size_t pos = 0;
+    while (pos < para.size()) {
+      const std::size_t sp = para.find(' ', pos);
+      std::string word =
+          para.substr(pos, sp == std::string::npos ? std::string::npos
+                                                   : sp - pos);
+      pos = sp == std::string::npos ? para.size() : sp + 1;
+      if (word.empty()) continue;
+      std::size_t word_cols = Columns(word);
+      if (line_cols > 0 && line_cols + 1 + word_cols > width) {
+        lines.push_back(std::move(line));
+        line.clear();
+        line_cols = 0;
+      }
+      // A word wider than the line on its own -- a path, a URL -- is
+      // split rather than allowed to run off the edge.
+      while (word_cols > width) {
+        const std::size_t room = line_cols > 0 ? 0 : width;
+        if (room == 0) {
+          lines.push_back(std::move(line));
+          line.clear();
+          line_cols = 0;
+          continue;
+        }
+        const std::size_t cut = PrefixBytes(word, room);
+        lines.push_back(word.substr(0, cut));
+        word.erase(0, cut);
+        word_cols -= room;
+      }
+      if (line_cols > 0) {
+        line += ' ';
+        ++line_cols;
+      }
+      line += word;
+      line_cols += word_cols;
+    }
+    lines.push_back(std::move(line));
+    if (nl == std::string::npos) break;
+    start = nl + 1;
+  }
+  return lines;
+}
+
 auto ClearScreen(std::ostream &out, const TerminalCaps &caps)
     -> void {
   if (caps.force_plain || caps.colors == ColorDepth::None) return;
@@ -532,29 +608,50 @@ auto RenderError(const std::string &code, const std::string &message,
     return;
   }
 
+  // Wrapped here, to the configured width, rather than left to FTXUI.
+  // `text()` never wraps and a screen fitted to it is clipped at the
+  // real terminal -- 80 columns when piped -- so `--width 220` still
+  // cut a hint mid-word, and the hint is the part that says what to do.
+  const std::size_t budget = caps.width > 0 ? caps.width : 80;
+  // Two columns of border either side of the content.
+  const std::size_t inner = budget > 4 ? budget - 2 : 2;
+  const std::string hint_label = "hint: ";
+  const std::size_t hint_indent = Columns(hint_label);
+  const std::size_t hint_width =
+      inner > hint_indent + 1 ? inner - hint_indent : 1;
+
+  const auto message_lines = WrapText(message, inner);
+  const auto hint_lines =
+      hint.empty() ? std::vector<std::string>{} : WrapText(hint, hint_width);
+
+  std::size_t natural = Columns("error  ") + Columns(code);
+  for (const auto &l : message_lines) natural = std::max(natural, Columns(l));
+  for (const auto &l : hint_lines) {
+    natural = std::max(natural, hint_indent + Columns(l));
+  }
+
+  const auto bad = colorful ? color(theme.bad) : nothing;
+  const auto warn = colorful ? color(theme.warn) : nothing;
   std::vector<Element> lines;
   lines.push_back(hbox({
-      text("error  ") | bold |
-          (colorful ? color(theme.bad) : nothing),
+      text("error  ") | bold | bad,
       text(code) | bold,
   }));
-  lines.push_back(text(message) |
-                  (colorful ? color(theme.bad) : nothing));
-  if (!hint.empty()) {
+  for (const auto &l : message_lines) lines.push_back(text(l) | bad);
+  if (!hint_lines.empty()) {
     lines.push_back(text(""));
-    lines.push_back(
-        hbox({text("hint: ") | bold |
-                  (colorful ? color(theme.warn) : nothing),
-              text(hint) |
-                  (colorful ? color(theme.warn) : nothing)}));
+    for (std::size_t i = 0; i < hint_lines.size(); ++i) {
+      Element label = i == 0 ? text(hint_label) | bold | warn
+                             : text(std::string(hint_indent, ' '));
+      lines.push_back(hbox({std::move(label), text(hint_lines[i]) | warn}));
+    }
   }
 
   Element body = vbox(std::move(lines));
-  Element framed =
-      body | borderRounded |
-      (colorful ? color(theme.bad) : nothing);
+  Element framed = body | borderRounded | bad;
+  const int screen_w = static_cast<int>(std::min(budget, natural + 2));
   auto screen = Screen::Create(
-      Dimension::Fit(framed, /*extend_beyond_screen=*/true),
+      Dimension::Fixed(screen_w),
       Dimension::Fit(framed, /*extend_beyond_screen=*/true));
   Render(screen, framed);
   renderer.Out() << ScreenText(screen, caps) << '\n';
