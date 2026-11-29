@@ -406,6 +406,24 @@ auto HandshakeCatalog(Shell &s) -> int {
   return MergeCatalog(s.tree, ParseKv(resp->data));
 }
 
+// The theme a session renders with: the one the user picked, else
+// one chosen for the terminal. Shared by the interactive and one-shot
+// paths so the two cannot drift apart.
+auto SessionTheme(const Shell &s) -> render::Theme {
+  return s.theme.value_or(
+      render::PickTheme(s.caps, render::DetectLightTerminal()));
+}
+
+// Every renderer in a session carries the session's format and theme.
+// One-shot once built its own with neither, so `--format json` printed
+// a table to the script that asked for JSON.
+auto SessionRenderer(const Shell &s, std::ostream &out)
+    -> render::Renderer {
+  return render::Renderer(
+      out, s.caps, s.format.value_or(render::OutputFormat::Table),
+      SessionTheme(s));
+}
+
 }  // namespace
 
 // Interactive-shell SIGINT semantics (bash-like), scoped RAII:
@@ -470,8 +488,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
   binfo.locked = s.locked;
   binfo.target_name = s.target_name;
   binfo.tip = render::PickTip();
-  const auto theme = s.theme.value_or(
-      render::PickTheme(s.caps, render::DetectLightTerminal()));
+  const auto theme = SessionTheme(s);
   std::cout << render::Banner(binfo, s.caps, theme);
 
   // The single most-reported "broken CLI" is no CLI bug at all:
@@ -513,9 +530,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
 
   s.stats.start = std::chrono::steady_clock::now();
 
-  render::Renderer renderer(
-      std::cout, s.caps,
-      s.format.value_or(render::OutputFormat::Table), theme);
+  render::Renderer renderer = SessionRenderer(s, std::cout);
 
   // Best-effort history load; absence of a backing file is fine.
   // In locked mode keep history strictly in-memory so a sandboxed
@@ -1513,7 +1528,7 @@ auto RunOneshot(Shell &s, const std::vector<std::string> &tokens)
   if (!result) return std::unexpected(result.error());
 
   if (result->response) {
-    render::Renderer renderer(std::cout, s.caps);
+    render::Renderer renderer = SessionRenderer(s, std::cout);
     try {
       s.adapter->RenderResponse(*parsed->spec, *result->response,
                                 renderer);

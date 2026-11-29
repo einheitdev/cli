@@ -32,6 +32,8 @@ einheit_add_test(test_confd_config_file)
 einheit_add_test(test_table_render)
 einheit_add_test(test_sparkline)
 einheit_add_test(test_oneshot)
+# Parses the one-shot output to prove `--format json` yields JSON.
+target_link_libraries(test_oneshot PRIVATE nlohmann_json::nlohmann_json)
 einheit_add_test(test_fuzzy)
 einheit_add_test(test_auth)
 einheit_add_test(test_history_aliases)
