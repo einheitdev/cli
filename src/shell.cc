@@ -1527,7 +1527,12 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
         add("unicode", s.caps.unicode ? "yes" : "no",
             s.caps.unicode ? render::Semantic::Good
                             : render::Semantic::Dim);
-        add("width", std::format("{}", s.caps.width));
+        // Unbounded: stdout is no terminal and nothing named a
+        // width, so tables render at their natural width.
+        add("width", s.caps.unbounded_width
+                         ? std::format("unbounded ({} for prose)",
+                                       s.caps.width)
+                         : std::format("{}", s.caps.width));
         add("height", std::format("{}", s.caps.height));
         add("is_tty", s.caps.is_tty ? "yes" : "no");
         // The raw signals capability detection ran on — the first

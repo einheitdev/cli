@@ -28,15 +28,31 @@ struct TerminalCaps {
   bool is_tty = false;
   /// True if the user (or pipe context) forced plain output.
   bool force_plain = false;
-  /// Terminal width in columns.
+  /// Terminal width in columns. Always non-zero; 80 when unknown.
   std::uint16_t width = 80;
   /// Terminal height in rows.
   std::uint16_t height = 24;
+  /// True when nothing said how wide the output is: stdout is not a
+  /// terminal and neither $COLUMNS nor --width gave a width. Tables
+  /// then render at their natural width instead of clipping to the
+  /// 80-column guess in `width`, which prose wrapping still uses.
+  bool unbounded_width = false;
 };
 
-/// Probe env, isatty(), ioctl(TIOCGWINSZ), locale.
+/// Probe env, isatty(), ioctl(TIOCGWINSZ), $COLUMNS, locale.
 /// @returns A populated TerminalCaps.
 auto DetectTerminal() -> TerminalCaps;
+
+/// Decide the output width from what detection found.
+/// @param tty_cols Columns reported by ioctl(TIOCGWINSZ); 0 if none.
+/// @param is_tty True if stdout is a terminal.
+/// @param columns_env Value of $COLUMNS, or nullptr if unset.
+/// @returns `tty_cols` when non-zero, else $COLUMNS when it is a
+///   positive integer that fits, else 80 on a terminal and 0 when
+///   stdout is not one (DetectTerminal() reports that as
+///   `unbounded_width`).
+auto ResolveWidth(std::uint16_t tty_cols, bool is_tty,
+                  const char *columns_env) -> std::uint16_t;
 
 /// Flags mirrored from the argv (--color=always|never|auto,
 /// --ascii, --width=N). Overrides applied on top of DetectTerminal().

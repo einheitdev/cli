@@ -322,6 +322,26 @@ auto ScreenText(const ftxui::Screen &screen, const TerminalCaps &caps)
   return out;
 }
 
+// `text` with the spaces at the end of every line removed. The last
+// cell's right padding is there to keep a separator off the text on a
+// terminal; in a file or a pipe it is only trailing whitespace.
+auto TrimLineEnds(const std::string &text) -> std::string {
+  std::string out;
+  out.reserve(text.size());
+  std::size_t start = 0;
+  while (start < text.size()) {
+    std::size_t nl = text.find('\n', start);
+    const bool has_nl = nl != std::string::npos;
+    if (!has_nl) nl = text.size();
+    std::size_t end = nl;
+    while (end > start && text[end - 1] == ' ') --end;
+    out.append(text, start, end - start);
+    if (has_nl) out += '\n';
+    start = nl + 1;
+  }
+  return out;
+}
+
 // Display columns of a UTF-8 string, counted as code points. Close
 // enough for the prose in an error box, which is what it measures.
 auto Columns(const std::string &s) -> std::size_t {
@@ -344,13 +364,26 @@ auto PrefixBytes(const std::string &s, std::size_t cols) -> std::size_t {
   return s.size();
 }
 
+// Columns the table may occupy. With an unbounded width there is no
+// edge to fit (stdout is not a terminal and no COLUMNS or --width said
+// otherwise), so the budget is the table's own natural width: nothing
+// is dropped or clipped, no note is printed, and the screen is no
+// wider than the content.
+auto TableBudget(const Table &t, const TerminalCaps &caps)
+    -> std::size_t {
+  if (!caps.unbounded_width) return caps.width > 0 ? caps.width : 80;
+  std::vector<std::size_t> all(t.columns.size());
+  for (std::size_t i = 0; i < all.size(); ++i) all[i] = i;
+  return TotalRenderedWidth(ColumnWidthsFor(t, caps, all));
+}
+
 auto RenderViaFtxui(const Table &t, std::ostream &out,
                     const TerminalCaps &caps, const Theme &theme)
     -> void {
   using namespace ftxui;
   if (t.columns.empty()) return;
 
-  const std::size_t budget = caps.width > 0 ? caps.width : 80;
+  const std::size_t budget = TableBudget(t, caps);
   auto visible = ChooseVisible(t, caps, budget);
 
   auto element = BuildFtxuiTable(t, caps, theme, visible, budget);
@@ -379,7 +412,13 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
       Dimension::Fixed(screen_w),
       Dimension::Fit(element, /*extend_beyond_screen=*/true));
   Render(screen, element);
-  out << ScreenText(screen, caps) << '\n';
+  // Unbounded output goes to a script or a log, not a screen. Escape
+  // sequences would hide the spaces from the trim, so styled output
+  // (`--color always` into a pipe) keeps them.
+  const bool styled = !caps.force_plain && caps.colors != ColorDepth::None;
+  const std::string text = ScreenText(screen, caps);
+  out << (caps.unbounded_width && !styled ? TrimLineEnds(text) : text)
+      << '\n';
 
   // Say when the reader is not seeing everything: whenever what is
   // left still needs more columns than it was given, and so some cell

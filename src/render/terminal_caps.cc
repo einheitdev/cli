@@ -4,11 +4,14 @@
 
 #include "einheit/cli/render/terminal_caps.h"
 
+#include <charconv>
 #include <clocale>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <string>
+#include <system_error>
 
 #include <sys/ioctl.h>
 #include <unistd.h>
@@ -56,6 +59,27 @@ auto DetectUnicode() -> bool {
 
 }  // namespace
 
+auto ResolveWidth(std::uint16_t tty_cols, bool is_tty,
+                  const char *columns_env) -> std::uint16_t {
+  if (tty_cols > 0) return tty_cols;
+  // No window size: a pipe, a redirect, `docker exec` without -t.
+  // COLUMNS is how a caller says how wide the reader is; anything
+  // that is not a whole positive number is ignored, not guessed at.
+  if (columns_env != nullptr && *columns_env != '\0') {
+    const char *last = columns_env + std::strlen(columns_env);
+    std::uint64_t v = 0;
+    const auto [end, ec] = std::from_chars(columns_env, last, v);
+    if (ec == std::errc() && end == last && v > 0 &&
+        v <= std::numeric_limits<std::uint16_t>::max()) {
+      return static_cast<std::uint16_t>(v);
+    }
+  }
+  // A terminal that will not say its size is still a terminal, and 80
+  // is the safe guess. A script or a log has no edge to clip at, so
+  // it gets whole values.
+  return is_tty ? 80 : 0;
+}
+
 auto DetectTerminal() -> TerminalCaps {
   TerminalCaps caps;
   caps.is_tty = ::isatty(STDOUT_FILENO) != 0;
@@ -82,11 +106,16 @@ auto DetectTerminal() -> TerminalCaps {
   caps.unicode = DetectUnicode();
 
   struct winsize ws{};
+  std::uint16_t tty_cols = 0;
   if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
       ws.ws_col > 0 && ws.ws_row > 0) {
-    caps.width = ws.ws_col;
+    tty_cols = ws.ws_col;
     caps.height = ws.ws_row;
   }
+  const std::uint16_t width =
+      ResolveWidth(tty_cols, caps.is_tty, std::getenv("COLUMNS"));
+  caps.unbounded_width = width == 0;
+  if (width > 0) caps.width = width;
   return caps;
 }
 
@@ -115,7 +144,10 @@ auto ApplyOverrides(TerminalCaps base, const CapOverrides &overrides)
     }
   }
   if (overrides.force_ascii) base.unicode = false;
-  if (overrides.width > 0) base.width = overrides.width;
+  if (overrides.width > 0) {
+    base.width = overrides.width;
+    base.unbounded_width = false;
+  }
   return base;
 }
 

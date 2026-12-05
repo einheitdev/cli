@@ -63,6 +63,13 @@ auto PipedUnicodeCaps(std::uint16_t width) -> TerminalCaps {
   return c;
 }
 
+// A pipe or a file with no COLUMNS and no --width.
+auto UnboundedCaps() -> TerminalCaps {
+  TerminalCaps c = PipedUnicodeCaps(80);
+  c.unbounded_width = true;
+  return c;
+}
+
 // The text of every line, with the box border characters and the
 // surrounding padding removed, joined by single spaces. Lets a test
 // ask whether a wrapped sentence survived whole.
@@ -361,6 +368,96 @@ TEST(TableWidth, DroppingLowPriorityColumnsStillCountsAsFitting) {
       << text;
   EXPECT_EQ(text.find("clipped"), std::string::npos)
       << "dropping a column is not clipping one:\n" << text;
+}
+
+// -- no terminal, no width ------------------------------------------
+//
+// `unbounded_width` is what DetectTerminal() reports when stdout is not
+// a terminal and neither COLUMNS nor --width named a width. A script or a
+// log has no edge to clip at, so it gets every value whole, every
+// column, no apology, and no padding trailing the lines.
+
+TEST(TableWidth, UnboundedRendersFullWidthWithNoNote) {
+  Table t = WideTable();
+  AddColumn(t, "COMMENT", Align::Left, Priority::Low);
+  t.rows[0].push_back(
+      Cell{"a low-priority comment that a narrow terminal would drop"});
+  std::ostringstream out;
+  Render(t, out, UnboundedCaps());
+  const auto text = out.str();
+  for (const char *whole :
+       {"aa:bb:cc:dd:ee:01", "10.10.0.101",
+        "a description long enough to matter here", "COMMENT",
+        "a low-priority comment that a narrow terminal would drop"}) {
+    EXPECT_NE(text.find(whole), std::string::npos)
+        << "'" << whole << "' was cut:\n" << text;
+  }
+  EXPECT_EQ(text.find("note:"), std::string::npos) << text;
+  EXPECT_EQ(text.find("clipped"), std::string::npos) << text;
+  EXPECT_EQ(text.find("hidden"), std::string::npos) << text;
+  EXPECT_GT(MaxLineColumns(text), 80u)
+      << "the table should be wider than the old 80 fallback";
+  std::istringstream lines(text);
+  std::string line;
+  while (std::getline(lines, line)) {
+    EXPECT_TRUE(line.empty() || line.back() != ' ')
+        << "trailing padding: '" << line << "'";
+  }
+}
+
+TEST(TableWidth, UnboundedMatchesAWideEnoughTerminal) {
+  // Natural width is exactly what a terminal wider than the table
+  // would show; the only difference is the trailing padding, which a
+  // terminal keeps and a file does not.
+  std::ostringstream unbounded;
+  std::ostringstream wide;
+  Render(WideTable(), unbounded, UnboundedCaps());
+  Render(WideTable(), wide, PipedUnicodeCaps(500));
+  std::istringstream a(unbounded.str());
+  std::istringstream b(wide.str());
+  std::string la;
+  std::string lb;
+  std::size_t n = 0;
+  while (std::getline(b, lb)) {
+    ASSERT_TRUE(std::getline(a, la)) << unbounded.str();
+    const auto e = lb.find_last_not_of(' ');
+    EXPECT_EQ(la, e == std::string::npos ? "" : lb.substr(0, e + 1));
+    ++n;
+  }
+  EXPECT_FALSE(std::getline(a, la));
+  EXPECT_GE(n, 2u);
+}
+
+TEST(TableWidth, BoundedOutputIsUnchangedByTheTrim) {
+  // A terminal's lines keep their padding: tty output is byte-for-byte
+  // what it was.
+  std::ostringstream out;
+  Render(WideTable(), out, PipedUnicodeCaps(500));
+  EXPECT_NE(out.str().find(" \n"), std::string::npos) << out.str();
+}
+
+TEST(TableWidth, ABoundedWidthStillClips) {
+  // The tty path is unchanged: 80 columns still clip and say so.
+  Table t = WideTable();
+  t.rows[0][2] = Cell{std::string(120, 'x')};
+  std::ostringstream out;
+  Render(t, out, PipedUnicodeCaps(80));
+  const auto text = out.str();
+  EXPECT_NE(text.find("values are clipped"), std::string::npos) << text;
+  EXPECT_EQ(text.find(std::string(120, 'x')), std::string::npos) << text;
+}
+
+TEST(ErrorBox, UnboundedWidthStillWraps) {
+  // An error box is prose, wrapped rather than clipped; with no width
+  // it keeps the 80-column wrap.
+  std::ostringstream out;
+  Renderer r(out, UnboundedCaps());
+  RenderError("code", "message", kLongHint, r);
+  const auto text = out.str();
+  EXPECT_LE(MaxLineColumns(text), 80u) << text;
+  EXPECT_NE(Unboxed(text).find("once the carrier is detected"),
+            std::string::npos)
+      << text;
 }
 
 // -- errors that fit ---------------------------------------------------
