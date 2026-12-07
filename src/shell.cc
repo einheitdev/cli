@@ -36,6 +36,7 @@
 #include "einheit/cli/auth.h"
 #include "einheit/cli/confd/commit_reply.h"
 #include "einheit/cli/engine.h"
+#include "einheit/cli/help.h"
 #include "einheit/cli/history.h"
 #include "einheit/cli/history_explorer.h"
 #include "einheit/cli/line_reader.h"
@@ -750,9 +751,16 @@ auto HandshakeCatalog(Shell &s) -> int {
 // The theme a session renders with: the one the user picked, else
 // one chosen for the terminal. Shared by the interactive and one-shot
 // paths so the two cannot drift apart.
+//
+// Whichever it is goes through ForDepth: a named theme or a theme
+// file is RGB, and on a sixteen-colour terminal its greys come out as
+// ANSI colour 8, which half the terminal themes in use draw in the
+// background colour.
 auto SessionTheme(const Shell &s) -> render::Theme {
-  return s.theme.value_or(
-      render::PickTheme(s.caps, render::DetectLightTerminal()));
+  return render::ForDepth(
+      s.theme.value_or(
+          render::PickTheme(s.caps, render::DetectLightTerminal())),
+      s.caps.colors);
 }
 
 // Every renderer in a session carries the session's format and theme.
@@ -763,6 +771,60 @@ auto SessionRenderer(const Shell &s, std::ostream &out)
   return render::Renderer(
       out, s.caps, s.format.value_or(render::OutputFormat::Table),
       SessionTheme(s));
+}
+
+// -- help -------------------------------------------------------------
+
+/// What help text is laid out for in this session.
+auto HelpLayout(const Shell &s) -> help::Layout {
+  help::Layout layout;
+  layout.width = s.caps.width > 0 ? s.caps.width : 80;
+  layout.unicode = s.caps.unicode;
+  layout.caller = s.caller.role;
+  return layout;
+}
+
+/// Why `help` had nothing to show.
+struct HelpRefusal {
+  std::string message;
+  std::string hint;
+};
+
+/// Run `help <words>` into `renderer`. Shared by the interactive
+/// shell and one-shot, because it is pure output: `einheit help set`
+/// from a script or over ssh is as good a question as at the prompt.
+///
+/// A machine format (`--format json`) gets rows, not prose: the index
+/// of every command for `help` and `help all`, and of the commands
+/// the words matched otherwise.
+/// @returns The refusal when nothing starts with the words.
+auto RunHelp(const Shell &s, const std::vector<std::string> &words,
+             render::Renderer &renderer) -> std::optional<HelpRefusal> {
+  const auto groups = s.adapter ? s.adapter->HelpGroups()
+                                : std::vector<help::Group>{};
+  const auto answer = help::Resolve(s.tree, groups, words, HelpLayout(s));
+  if (answer.kind == help::Kind::NoMatch) {
+    return HelpRefusal{answer.message, answer.hint};
+  }
+  if (renderer.Format() != render::OutputFormat::Table) {
+    if (answer.matches.empty()) {
+      render::RenderFormatted(BuildHelpIndex(s.tree), renderer);
+      return std::nullopt;
+    }
+    CommandTree matched;
+    for (const auto *spec : answer.matches) {
+      (void)Register(matched, *spec);
+    }
+    render::RenderFormatted(BuildHelpIndex(matched), renderer);
+    return std::nullopt;
+  }
+  if (answer.kind == help::Kind::Index) {
+    render::RenderFormatted(BuildHelpIndex(s.tree), renderer);
+    return std::nullopt;
+  }
+  renderer.Out() << help::Paint(answer.lines, renderer.GetTheme(),
+                                renderer.Caps());
+  return std::nullopt;
 }
 
 // -- watch ------------------------------------------------------------
@@ -1112,11 +1174,9 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     }
   }
 
-  // replxx colours its menus itself, so it needs the caps verdict.
-  const bool reader_no_color =
-      s.caps.force_plain ||
-      s.caps.colors == render::ColorDepth::None;
-  auto reader = NewLineReader(reader_no_color);
+  // replxx colours its menus and its hint itself, so it needs the
+  // caps verdict: whether to colour at all, and how deep.
+  auto reader = NewLineReader(s.caps);
   reader->SeedHistory(CommandLines(history));
   reader->SetCompletion(
       [&](const std::vector<std::string> &preceding,
@@ -1142,22 +1202,30 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
           }
           if (!full_path.empty()) full_path += ' ';
           full_path += name;
+          // One line, the same one `help` lists the command with: a
+          // whole help paragraph here wrapped under the names.
+          std::size_t under = 0;
+          for (const auto &[path, spec] : s.tree.by_path) {
+            if (path.rfind(full_path + " ", 0) == 0) ++under;
+          }
           auto it = s.tree.by_path.find(full_path);
           if (it != s.tree.by_path.end()) {
-            c.help = it->second.help;
-          } else {
-            for (const auto &[path, spec] : s.tree.by_path) {
-              if (path.rfind(full_path + " ", 0) == 0) {
-                c.help =
-                    std::format("(more under `{}`)", full_path);
-                break;
-              }
-            }
+            c.help = help::Brief(it->second);
+            if (under > 0) c.help += std::format(" (+{} more)", under);
+          } else if (under > 0) {
+            c.help = std::format("{} commands, `help {}`", under,
+                                 full_path);
           }
           out.push_back(std::move(c));
         }
         return out;
       });
+  // `?` on an empty line is `help`: one answer to both.
+  reader->SetOverview([&]() -> std::string {
+    return help::Paint(
+        help::Overview(s.tree, s.adapter->HelpGroups(), HelpLayout(s)),
+        theme, s.caps);
+  });
 
   while (true) {
    // Per-command safety net: no bug in any command handler or
@@ -1413,25 +1481,17 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     if (result->handled_locally) {
       if (parsed->spec->path == "help" ||
           parsed->spec->path == "?") {
-        if (parsed->args.empty()) {
-          auto tbl = BuildHelpIndex(s.tree);
-          render::RenderFormatted(tbl, renderer);
+        // Buffered like a daemon's answer, so that `help all` and a
+        // long `help show` go through the pager and not off the top.
+        std::ostringstream buf;
+        render::Renderer buffered(buf, s.caps, renderer.Format(),
+                                  renderer.GetTheme());
+        if (const auto refusal = RunHelp(s, parsed->args, buffered);
+            refusal) {
+          render::RenderError("help", refusal->message, refusal->hint,
+                              renderer);
         } else {
-          std::string target_path;
-          for (std::size_t i = 0; i < parsed->args.size(); ++i) {
-            if (i > 0) target_path += ' ';
-            target_path += parsed->args[i];
-          }
-          auto it = s.tree.by_path.find(target_path);
-          if (it == s.tree.by_path.end()) {
-            render::RenderError(
-                "help",
-                std::format("no such command '{}'", target_path),
-                "", renderer);
-          } else {
-            auto tbl = BuildCommandHelp(it->second);
-            render::RenderFormatted(tbl, renderer);
-          }
+          render::Flush(buf.str(), s.caps, /*allow_pager=*/!s.locked);
         }
       } else if (parsed->spec->path == "show schema") {
         const std::string prefix =
@@ -2098,8 +2158,9 @@ auto RunOneshot(Shell &s, const std::vector<std::string> &tokens)
   // invocation used to fall through it, print nothing at all, and
   // exit 0. `einheit-f watch show leases` over SSH is exactly how an
   // operator away from the box would use this, so `watch` is made to
-  // work here, and everything else says plainly that it is a shell
-  // command instead of pretending to have run.
+  // work here; `help` is pure output and works here too; and
+  // everything else says plainly that it is a shell command instead
+  // of pretending to have run.
   if (parsed->spec->wire_command.empty() && !s.pre_dispatch) {
     render::Renderer renderer = SessionRenderer(s, std::cout);
     if (parsed->spec->path == "watch") {
@@ -2107,6 +2168,15 @@ auto RunOneshot(Shell &s, const std::vector<std::string> &tokens)
       if (!w) {
         return std::unexpected(
             MakeError(ShellError::LoopFailed, w.error()));
+      }
+      return DispatchResult{.handled_locally = true};
+    }
+    if (parsed->spec->path == "help" || parsed->spec->path == "?") {
+      if (const auto refusal = RunHelp(s, parsed->args, renderer);
+          refusal) {
+        return std::unexpected(MakeError(
+            ShellError::LoopFailed,
+            std::format("{}; {}", refusal->message, refusal->hint)));
       }
       return DispatchResult{.handled_locally = true};
     }

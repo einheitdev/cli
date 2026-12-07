@@ -21,7 +21,35 @@
 #include <string>
 #include <vector>
 
+#include "einheit/cli/render/terminal_caps.h"
+
 namespace einheit::cli {
+
+/// How the completion hint (the rest of the word, shown ahead of the
+/// cursor before it is typed) is drawn.
+struct HintStyle {
+  /// xterm-256 colour index, or nothing for the terminal's own
+  /// foreground.
+  std::optional<int> xterm;
+  /// Underlined: what tells the hint from typed text where there is
+  /// no colour that can be trusted to do it.
+  bool underline = false;
+
+  auto operator==(const HintStyle &) const -> bool = default;
+};
+
+/// Choose the hint's style for a terminal.
+///
+/// It was ANSI colour 8 for everybody, and colour 8 is the background
+/// of Solarized dark and close to it in many other themes: the hint
+/// was drawn and could not be seen. At 256 colours or more it is the
+/// fixed mid grey of `render::kMutedXterm`, readable on dark and on
+/// light. At sixteen there is no grey that is not the terminal
+/// theme's to define, so the hint is the terminal's own foreground,
+/// underlined to set it apart from what was typed.
+/// @param depth What the terminal can show.
+/// @returns The style; plain for `ColorDepth::None`.
+auto HintStyleFor(render::ColorDepth depth) -> HintStyle;
 
 /// Called on tab-complete with the tokens already entered and the
 /// partial token being typed. Returns the candidate list.
@@ -74,6 +102,15 @@ class LineReader {
   /// Install the `?` inline-help callback. No-op for readers that
   /// can't bind individual keys.
   virtual auto SetHelp(HelpFn fn) -> void = 0;
+
+  /// Install what `?` prints on an EMPTY line: the same overview that
+  /// `help` prints, so that the two first things an operator tries
+  /// give one answer. Without it `?` on an empty line lists every
+  /// first word through the HelpFn. No-op by default.
+  /// @param fn Returns the text, lines ending in `\n`.
+  virtual auto SetOverview(std::function<std::string()> fn) -> void {
+    (void)fn;
+  }
 };
 
 /// Construct the best available line reader. Prefers readline when
@@ -84,6 +121,14 @@ class LineReader {
 ///   NO_COLOR / ColorDepth::None terminals never receive raw SGR.
 /// @returns Owned LineReader.
 auto NewLineReader(bool no_color = false)
+    -> std::unique_ptr<LineReader>;
+
+/// Construct the best available line reader for a terminal. The
+/// reader's own colouring follows the caps: none when they say plain,
+/// and a hint style chosen by `HintStyleFor`.
+/// @param caps The terminal, as the renderer sees it.
+/// @returns Owned LineReader.
+auto NewLineReader(const render::TerminalCaps &caps)
     -> std::unique_ptr<LineReader>;
 
 }  // namespace einheit::cli

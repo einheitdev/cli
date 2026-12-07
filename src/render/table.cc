@@ -497,15 +497,20 @@ auto JsonEscape(const std::string &s) -> std::string {
   return out;
 }
 
-auto RenderJson(const Table &t, std::ostream &out, bool colorize)
-    -> void {
+// Punctuation is muted, and muted is never ANSI colour 8: see
+// kMutedXterm. At sixteen colours it is left in the terminal's own
+// foreground.
+auto RenderJson(const Table &t, std::ostream &out,
+                const TerminalCaps &caps) -> void {
+  const bool colorize =
+      !caps.force_plain && caps.colors != ColorDepth::None;
   constexpr const char *kKey = "\x1b[36m";
   constexpr const char *kStr = "\x1b[32m";
-  constexpr const char *kPunct = "\x1b[90m";
   constexpr const char *kReset = "\x1b[0m";
+  const std::string punct = colorize ? MutedSgr(caps.colors) : "";
   const char *ck = colorize ? kKey : "";
   const char *cs = colorize ? kStr : "";
-  const char *cp = colorize ? kPunct : "";
+  const char *cp = punct.c_str();
   const char *cr = colorize ? kReset : "";
 
   out << cp << '[' << cr;
@@ -525,13 +530,15 @@ auto RenderJson(const Table &t, std::ostream &out, bool colorize)
   out << cp << ']' << cr << "\n";
 }
 
-auto RenderYaml(const Table &t, std::ostream &out, bool colorize)
-    -> void {
+auto RenderYaml(const Table &t, std::ostream &out,
+                const TerminalCaps &caps) -> void {
+  const bool colorize =
+      !caps.force_plain && caps.colors != ColorDepth::None;
   constexpr const char *kKey = "\x1b[36m";
-  constexpr const char *kDash = "\x1b[90m";
   constexpr const char *kReset = "\x1b[0m";
+  const std::string dash = colorize ? MutedSgr(caps.colors) : "";
   const char *ck = colorize ? kKey : "";
-  const char *cd = colorize ? kDash : "";
+  const char *cd = dash.c_str();
   const char *cr = colorize ? kReset : "";
 
   if (t.rows.empty()) {
@@ -737,18 +744,12 @@ auto RenderError(const std::string &code, const std::string &message,
 
 auto RenderFormatted(const Table &t, Renderer &renderer) -> void {
   switch (renderer.Format()) {
-    case OutputFormat::Json: {
-      const auto &c = renderer.Caps();
-      RenderJson(t, renderer.Out(),
-                 !c.force_plain && c.colors != ColorDepth::None);
+    case OutputFormat::Json:
+      RenderJson(t, renderer.Out(), renderer.Caps());
       return;
-    }
-    case OutputFormat::Yaml: {
-      const auto &c = renderer.Caps();
-      RenderYaml(t, renderer.Out(),
-                 !c.force_plain && c.colors != ColorDepth::None);
+    case OutputFormat::Yaml:
+      RenderYaml(t, renderer.Out(), renderer.Caps());
       return;
-    }
     case OutputFormat::Set:
       RenderSet(t, renderer.Out());
       return;

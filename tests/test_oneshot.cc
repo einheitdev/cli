@@ -254,7 +254,7 @@ TEST(RunOneshot, InteractiveOnlyVerbsAreRefusedNotIgnored) {
   auto [s, ok] = BuildShell(daemon);
   ASSERT_TRUE(ok);
 
-  for (const char *verb : {"help", "history", "alias"}) {
+  for (const char *verb : {"history", "alias"}) {
     auto r = RunOneshot(s, {verb});
     ASSERT_FALSE(r.has_value())
         << verb << " silently did nothing and reported success";
@@ -262,6 +262,75 @@ TEST(RunOneshot, InteractiveOnlyVerbsAreRefusedNotIgnored) {
               std::string::npos)
         << verb << ": " << r.error().message;
   }
+}
+
+// `help` is pure output, and what somebody who has not opened the
+// shell yet asks first. It answered "`help` is an interactive shell
+// command".
+TEST(RunOneshot, HelpWorksWithoutAShell) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+
+  std::string overview;
+  {
+    CoutCapture cap;
+    auto r = RunOneshot(s, {"help"});
+    ASSERT_TRUE(r.has_value()) << r.error().message;
+    EXPECT_TRUE(r->handled_locally);
+    overview = cap.str();
+  }
+  EXPECT_NE(overview.find("Finding more"), std::string::npos) << overview;
+  EXPECT_NE(overview.find("help <word>"), std::string::npos) << overview;
+  EXPECT_EQ(overview.find('\x1b'), std::string::npos) << overview;
+
+  std::string listing;
+  {
+    CoutCapture cap;
+    ASSERT_TRUE(RunOneshot(s, {"help", "show"}).has_value());
+    listing = cap.str();
+  }
+  EXPECT_NE(listing.find("start with `show`"), std::string::npos)
+      << listing;
+  EXPECT_NE(listing.find("show schema"), std::string::npos) << listing;
+
+  std::string page;
+  {
+    CoutCapture cap;
+    ASSERT_TRUE(RunOneshot(s, {"help", "show", "schema"}).has_value());
+    page = cap.str();
+  }
+  EXPECT_TRUE(page.starts_with("show schema")) << page;
+
+  auto none = RunOneshot(s, {"help", "shwo"});
+  ASSERT_FALSE(none.has_value());
+  EXPECT_NE(none.error().message.find("no command starts with 'shwo'"),
+            std::string::npos)
+      << none.error().message;
+  EXPECT_NE(none.error().message.find("did you mean `show`?"),
+            std::string::npos)
+      << none.error().message;
+}
+
+// A script that asks for JSON gets rows, not prose.
+TEST(RunOneshot, HelpInAMachineFormatIsTheIndexOfWhatMatched) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  s.format = render::OutputFormat::Json;
+
+  std::string out;
+  {
+    CoutCapture cap;
+    ASSERT_TRUE(RunOneshot(s, {"help", "show", "sch"}).has_value());
+    out = cap.str();
+  }
+  const auto j = nlohmann::json::parse(out, nullptr, false);
+  ASSERT_TRUE(j.is_array()) << out;
+  ASSERT_EQ(j.size(), 1u) << out;
+  EXPECT_EQ(j[0]["command"], "show schema");
 }
 
 TEST(RunOneshot, WatchWithoutATopicFailsRatherThanHanging) {

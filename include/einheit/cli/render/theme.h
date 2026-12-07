@@ -112,6 +112,52 @@ auto PickTheme(const TerminalCaps &caps, bool prefer_light = false)
 /// @returns ANSI escape, e.g. "\x1b[38;2;122;162;247m".
 auto FgAnsi(ftxui::Color c) -> std::string;
 
+/// The one grey muted text is drawn in where the terminal has 256
+/// colours or more: xterm 244, #808080.
+///
+/// Muted text used to be ANSI colour 8, "bright black", and what
+/// colour 8 looks like is the terminal theme's to decide. Solarized
+/// and a good many other dark themes make it the background or one
+/// shade off it, so the completion hint, a table's dim cells and the
+/// punctuation of `--format json` were there and could not be read.
+/// A colour from the 256 cube is the same grey whatever the palette,
+/// and this one is as far from black as it is from white (contrast
+/// 5.3 and 3.9).
+inline constexpr int kMutedXterm = 244;
+
+/// The xterm-256 index muted text is drawn in.
+/// @param depth What the terminal can show.
+/// @returns `kMutedXterm` at 256 colours or more. Nothing at sixteen
+///   colours or none, where the only foreground that cannot coincide
+///   with the background is the terminal's own.
+auto MutedXterm(ColorDepth depth) -> std::optional<int>;
+
+/// The same choice as an ftxui colour.
+/// @param depth What the terminal can show.
+/// @returns The grey, or `Color::Default`.
+auto MutedColor(ColorDepth depth) -> ftxui::Color;
+
+/// The same choice as an SGR sequence, for text written without the
+/// FTXUI screen layer.
+/// @param depth What the terminal can show.
+/// @returns `ESC[38;5;244m`, or "" for the terminal's own foreground.
+auto MutedSgr(ColorDepth depth) -> std::string;
+
+/// A theme with nothing in it that a terminal of this depth could
+/// draw in its background colour.
+///
+/// At sixteen colours every grey there is belongs to the terminal
+/// theme (colours 0, 7, 8 and 15), and an RGB grey from a named theme
+/// or a theme file is mapped to the nearest of them on the way out.
+/// So the roles that are greys by nature (`dim`, `border`,
+/// `emphasis`, `prompt_at`) become the terminal's own foreground
+/// there; emphasis is carried by bold. At 256 colours or more the
+/// theme is returned as it is.
+/// @param theme The theme the session asked for.
+/// @param depth What the terminal can show.
+/// @returns The theme to render with.
+auto ForDepth(Theme theme, ColorDepth depth) -> Theme;
+
 /// Errors raised by theme loading.
 enum class ThemeError {
   /// File missing or unreadable.

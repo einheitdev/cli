@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <format>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -22,6 +23,7 @@
 #include <replxx.hxx>
 
 #include "einheit/cli/no_throw.h"
+#include "einheit/cli/render/theme.h"
 
 namespace einheit::cli {
 namespace {
@@ -58,7 +60,8 @@ class StdinReader : public LineReader {
 //  * bind_key('?')           — inline help popup
 class ReplxxReader : public LineReader {
  public:
-  explicit ReplxxReader(bool no_color) : no_color_(no_color) {
+  ReplxxReader(bool no_color, HintStyle hint)
+      : no_color_(no_color), hint_color_(ToReplxx(hint)) {
     // replxx colours its completion menu and hints on its own,
     // bypassing the renderer's capability gate. When the caps say
     // plain (NO_COLOR, dumb pipe, ColorDepth::None), replxx must
@@ -89,7 +92,7 @@ class ReplxxReader : public LineReader {
         [this](const std::string &ctx, int &len,
                replxx::Replxx::Color &color)
             -> replxx::Replxx::hints_t {
-          color = replxx::Replxx::Color::GRAY;
+          color = hint_color_;
           if (!help_fn_) return {};
           // Empty buffer — don't hint. Otherwise the completion
           // set expands to every registered verb and we'd pick
@@ -221,7 +224,23 @@ class ReplxxReader : public LineReader {
     help_fn_ = std::move(fn);
   }
 
+  auto SetOverview(std::function<std::string()> fn) -> void override {
+    overview_fn_ = std::move(fn);
+  }
+
  private:
+  /// A HintStyle as the colour replxx draws hints in.
+  static auto ToReplxx(const HintStyle &style) -> replxx::Replxx::Color {
+    auto color = replxx::Replxx::Color::DEFAULT;
+    if (style.xterm) {
+      // An index of the grey ramp, 232 to 255, is a level of it.
+      color = *style.xterm >= 232 && *style.xterm <= 255
+                  ? replxx::color::grayscale(*style.xterm - 232)
+                  : static_cast<replxx::Replxx::Color>(*style.xterm);
+    }
+    return style.underline ? replxx::color::underline(color) : color;
+  }
+
   /// Synthetic key used to sequence grid painting after replxx's
   /// own refresh — a private-use codepoint no terminal emits.
   static constexpr char32_t kMenuPaintKey = 0x10FFFD;
@@ -463,8 +482,6 @@ class ReplxxReader : public LineReader {
         preceding.pop_back();
       }
     }
-    auto candidates = help_fn_(preceding, partial);
-
     // Lead with CR + ESC[K so the overlay starts at column
     // 0 and the prompt line we were typing on gets cleared
     // before the block; replxx redraws the prompt + buffer
@@ -473,18 +490,50 @@ class ReplxxReader : public LineReader {
     // orphan.
     std::string block;
     block += "\r\x1b[K\n";
+    // Nothing typed yet: `?` is the question `help` answers, and it
+    // gets the same answer rather than every first word there is.
+    if (preceding.empty() && partial.empty() && overview_fn_) {
+      block += overview_fn_();
+      rx_.print("%s", block.c_str());
+      return;
+    }
+    auto candidates = help_fn_(preceding, partial);
     if (candidates.empty()) {
       block += "  (no candidates)\n";
     } else {
+      int width = 80;
+      struct winsize ws {};
+      if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+          ws.ws_col > 0) {
+        width = ws.ws_col;
+      }
       std::size_t w = 4;
       for (const auto &c : candidates) {
         w = std::max(w, c.name.size());
       }
+      // A description longer than the line would wrap under the
+      // names; it is cut instead, and `help <command>` has all of it.
+      const std::size_t used = 2 + w + 3;
+      const std::size_t room =
+          static_cast<std::size_t>(width) > used + 4
+              ? static_cast<std::size_t>(width) - used - 1
+              : 0;
       for (const auto &c : candidates) {
         block += "  ";
         block += c.name;
         block += std::string(w - c.name.size() + 3, ' ');
-        block += c.help;
+        if (room > 0 && c.help.size() > room) {
+          // Cut between characters, not inside one.
+          std::size_t cut = room - 3;
+          while (cut > 0 &&
+                 (static_cast<unsigned char>(c.help[cut]) & 0xC0) ==
+                     0x80) {
+            --cut;
+          }
+          block += c.help.substr(0, cut) + "...";
+        } else {
+          block += c.help;
+        }
         block += '\n';
       }
     }
@@ -494,7 +543,9 @@ class ReplxxReader : public LineReader {
   replxx::Replxx rx_;
   CompletionFn completion_fn_;
   HelpFn help_fn_;
+  std::function<std::string()> overview_fn_;
   bool no_color_ = false;
+  replxx::Replxx::Color hint_color_ = replxx::Replxx::Color::DEFAULT;
   // zsh-style completion-menu state (see MenuStep).
   bool menu_active_ = false;
   std::vector<std::string> menu_items_;
@@ -508,11 +559,38 @@ class ReplxxReader : public LineReader {
 
 }  // namespace
 
+auto HintStyleFor(render::ColorDepth depth) -> HintStyle {
+  switch (depth) {
+    case render::ColorDepth::Ansi256:
+    case render::ColorDepth::TrueColor:
+      return {.xterm = render::kMutedXterm, .underline = false};
+    case render::ColorDepth::Ansi16:
+      return {.xterm = std::nullopt, .underline = true};
+    case render::ColorDepth::None:
+      break;
+  }
+  return {};
+}
+
 auto NewLineReader(bool no_color) -> std::unique_ptr<LineReader> {
+  render::TerminalCaps caps;
+  // Nothing is known about the terminal but that it has colour: the
+  // sixteen-colour choices are the ones safe everywhere.
+  caps.colors = no_color ? render::ColorDepth::None
+                         : render::ColorDepth::Ansi16;
+  caps.force_plain = no_color;
+  return NewLineReader(caps);
+}
+
+auto NewLineReader(const render::TerminalCaps &caps)
+    -> std::unique_ptr<LineReader> {
   if (::isatty(STDIN_FILENO) == 0) {
     return std::make_unique<StdinReader>();
   }
-  return std::make_unique<ReplxxReader>(no_color);
+  const bool no_color =
+      caps.force_plain || caps.colors == render::ColorDepth::None;
+  return std::make_unique<ReplxxReader>(
+      no_color, no_color ? HintStyle{} : HintStyleFor(caps.colors));
 }
 
 }  // namespace einheit::cli
