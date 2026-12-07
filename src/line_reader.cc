@@ -22,6 +22,7 @@
 #include <replxx.hxx>
 
 #include "einheit/cli/no_throw.h"
+#include "einheit/cli/render/theme.h"
 
 namespace einheit::cli {
 namespace {
@@ -58,7 +59,8 @@ class StdinReader : public LineReader {
 //  * bind_key('?')           — inline help popup
 class ReplxxReader : public LineReader {
  public:
-  explicit ReplxxReader(bool no_color) : no_color_(no_color) {
+  ReplxxReader(bool no_color, HintStyle hint)
+      : no_color_(no_color), hint_color_(ToReplxx(hint)) {
     // replxx colours its completion menu and hints on its own,
     // bypassing the renderer's capability gate. When the caps say
     // plain (NO_COLOR, dumb pipe, ColorDepth::None), replxx must
@@ -89,7 +91,7 @@ class ReplxxReader : public LineReader {
         [this](const std::string &ctx, int &len,
                replxx::Replxx::Color &color)
             -> replxx::Replxx::hints_t {
-          color = replxx::Replxx::Color::GRAY;
+          color = hint_color_;
           if (!help_fn_) return {};
           // Empty buffer — don't hint. Otherwise the completion
           // set expands to every registered verb and we'd pick
@@ -222,6 +224,18 @@ class ReplxxReader : public LineReader {
   }
 
  private:
+  /// A HintStyle as the colour replxx draws hints in.
+  static auto ToReplxx(const HintStyle &style) -> replxx::Replxx::Color {
+    auto color = replxx::Replxx::Color::DEFAULT;
+    if (style.xterm) {
+      // An index of the grey ramp, 232 to 255, is a level of it.
+      color = *style.xterm >= 232 && *style.xterm <= 255
+                  ? replxx::color::grayscale(*style.xterm - 232)
+                  : static_cast<replxx::Replxx::Color>(*style.xterm);
+    }
+    return style.underline ? replxx::color::underline(color) : color;
+  }
+
   /// Synthetic key used to sequence grid painting after replxx's
   /// own refresh — a private-use codepoint no terminal emits.
   static constexpr char32_t kMenuPaintKey = 0x10FFFD;
@@ -495,6 +509,7 @@ class ReplxxReader : public LineReader {
   CompletionFn completion_fn_;
   HelpFn help_fn_;
   bool no_color_ = false;
+  replxx::Replxx::Color hint_color_ = replxx::Replxx::Color::DEFAULT;
   // zsh-style completion-menu state (see MenuStep).
   bool menu_active_ = false;
   std::vector<std::string> menu_items_;
@@ -508,11 +523,38 @@ class ReplxxReader : public LineReader {
 
 }  // namespace
 
+auto HintStyleFor(render::ColorDepth depth) -> HintStyle {
+  switch (depth) {
+    case render::ColorDepth::Ansi256:
+    case render::ColorDepth::TrueColor:
+      return {.xterm = render::kMutedXterm, .underline = false};
+    case render::ColorDepth::Ansi16:
+      return {.xterm = std::nullopt, .underline = true};
+    case render::ColorDepth::None:
+      break;
+  }
+  return {};
+}
+
 auto NewLineReader(bool no_color) -> std::unique_ptr<LineReader> {
+  render::TerminalCaps caps;
+  // Nothing is known about the terminal but that it has colour: the
+  // sixteen-colour choices are the ones safe everywhere.
+  caps.colors = no_color ? render::ColorDepth::None
+                         : render::ColorDepth::Ansi16;
+  caps.force_plain = no_color;
+  return NewLineReader(caps);
+}
+
+auto NewLineReader(const render::TerminalCaps &caps)
+    -> std::unique_ptr<LineReader> {
   if (::isatty(STDIN_FILENO) == 0) {
     return std::make_unique<StdinReader>();
   }
-  return std::make_unique<ReplxxReader>(no_color);
+  const bool no_color =
+      caps.force_plain || caps.colors == render::ColorDepth::None;
+  return std::make_unique<ReplxxReader>(
+      no_color, no_color ? HintStyle{} : HintStyleFor(caps.colors));
 }
 
 }  // namespace einheit::cli

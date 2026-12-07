@@ -750,9 +750,16 @@ auto HandshakeCatalog(Shell &s) -> int {
 // The theme a session renders with: the one the user picked, else
 // one chosen for the terminal. Shared by the interactive and one-shot
 // paths so the two cannot drift apart.
+//
+// Whichever it is goes through ForDepth: a named theme or a theme
+// file is RGB, and on a sixteen-colour terminal its greys come out as
+// ANSI colour 8, which half the terminal themes in use draw in the
+// background colour.
 auto SessionTheme(const Shell &s) -> render::Theme {
-  return s.theme.value_or(
-      render::PickTheme(s.caps, render::DetectLightTerminal()));
+  return render::ForDepth(
+      s.theme.value_or(
+          render::PickTheme(s.caps, render::DetectLightTerminal())),
+      s.caps.colors);
 }
 
 // Every renderer in a session carries the session's format and theme.
@@ -1112,11 +1119,9 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     }
   }
 
-  // replxx colours its menus itself, so it needs the caps verdict.
-  const bool reader_no_color =
-      s.caps.force_plain ||
-      s.caps.colors == render::ColorDepth::None;
-  auto reader = NewLineReader(reader_no_color);
+  // replxx colours its menus and its hint itself, so it needs the
+  // caps verdict: whether to colour at all, and how deep.
+  auto reader = NewLineReader(s.caps);
   reader->SeedHistory(CommandLines(history));
   reader->SetCompletion(
       [&](const std::vector<std::string> &preceding,

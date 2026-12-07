@@ -89,6 +89,60 @@ TEST(Theme, LoadsFromYamlWithHexAndNames) {
   SUCCEED();
 }
 
+TEST(Theme, MutedIsAFixedGreyOrTheTerminalsOwnForeground) {
+  EXPECT_EQ(MutedXterm(ColorDepth::TrueColor), kMutedXterm);
+  EXPECT_EQ(MutedXterm(ColorDepth::Ansi256), kMutedXterm);
+  EXPECT_FALSE(MutedXterm(ColorDepth::Ansi16).has_value());
+  EXPECT_FALSE(MutedXterm(ColorDepth::None).has_value());
+
+  EXPECT_EQ(MutedSgr(ColorDepth::Ansi256), "\x1b[38;5;244m");
+  EXPECT_EQ(MutedSgr(ColorDepth::TrueColor), "\x1b[38;5;244m");
+  // Not SGR 90 and not SGR 30: nothing at all.
+  EXPECT_EQ(MutedSgr(ColorDepth::Ansi16), "");
+  EXPECT_EQ(MutedSgr(ColorDepth::None), "");
+
+  EXPECT_EQ(MutedColor(ColorDepth::Ansi16), ftxui::Color::Default);
+  EXPECT_NE(MutedColor(ColorDepth::Ansi256), ftxui::Color::Default);
+  EXPECT_NE(MutedColor(ColorDepth::Ansi256), ftxui::Color::GrayDark);
+}
+
+// Colours 0, 7, 8 and 15 look like whatever the terminal theme says,
+// and each is the background of some theme in common use. A theme the
+// framework picks by itself must not draw text in any of them.
+TEST(Theme, NoDefaultThemeDrawsTextInAPaletteGrey) {
+  const ftxui::Color greys[] = {
+      ftxui::Color::Black, ftxui::Color::GrayLight,
+      ftxui::Color::GrayDark, ftxui::Color::White};
+  const Theme themes[] = {DefaultDarkTrueColor(), DefaultDarkAnsi(),
+                          DefaultLightTrueColor(), DefaultLightAnsi()};
+  for (const auto &t : themes) {
+    for (const auto &grey : greys) {
+      EXPECT_NE(t.dim, grey);
+      EXPECT_NE(t.emphasis, grey);
+      EXPECT_NE(t.border, grey);
+      EXPECT_NE(t.prompt_at, grey);
+    }
+  }
+}
+
+TEST(Theme, AtSixteenColoursTheGreyRolesAreTheTerminalsForeground) {
+  // A named theme is RGB, and at sixteen colours its greys would be
+  // mapped onto the palette's.
+  const auto safe = ForDepth(OceanTheme(), ColorDepth::Ansi16);
+  EXPECT_EQ(safe.dim, ftxui::Color::Default);
+  EXPECT_EQ(safe.border, ftxui::Color::Default);
+  EXPECT_EQ(safe.emphasis, ftxui::Color::Default);
+  EXPECT_EQ(safe.prompt_at, ftxui::Color::Default);
+  // The hues are kept.
+  EXPECT_EQ(safe.good, OceanTheme().good);
+  EXPECT_EQ(safe.bad, OceanTheme().bad);
+
+  // With 256 colours a theme is what it says it is.
+  const auto same = ForDepth(OceanTheme(), ColorDepth::Ansi256);
+  EXPECT_EQ(same.dim, OceanTheme().dim);
+  EXPECT_EQ(same.emphasis, OceanTheme().emphasis);
+}
+
 TEST(Theme, MissingFileReportsNotFound) {
   auto t = LoadTheme("/tmp/definitely-not-a-theme.yaml",
                      DefaultDarkAnsi());

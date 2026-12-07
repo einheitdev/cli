@@ -104,10 +104,16 @@ auto DefaultDarkTrueColor() -> Theme {
   t.good        = Rgb(0x99DA3D);  // lime — success, additions
   t.warn        = Rgb(0xF9CB52);  // khaki — caution, changes
   t.bad         = Rgb(0xFF5454);  // red — failure, removals
-  t.dim         = Rgb(0x626262);  // grey39 — muted context
-  t.emphasis    = Rgb(0xF6FAFA);  // near-white — headers
+  // The three below are not hues, and this theme is what a terminal
+  // gets whose background nobody could ask about (COLORFGBG is rarely
+  // set). So they are the ones that must read on any background: the
+  // mid grey of kMutedXterm, and for emphasis the terminal's own
+  // foreground, which the renderer sets bold. Near-white headers on
+  // a white terminal were not there at all.
+  t.dim         = Rgb(0x808080);  // xterm 244, muted context
+  t.emphasis    = ftxui::Color::Default;
   t.info        = Rgb(0x4DB9F4);  // electric blue — labels
-  t.border      = Rgb(0x4E4E4E);  // grey30 — table rules
+  t.border      = Rgb(0x808080);  // xterm 244, table rules
   t.accent      = Rgb(0xE061F9);  // violet — logo + prompt glyph
   t.prompt_user = Rgb(0xADADF3);  // lavender — the `user` part
   t.prompt_at   = Rgb(0x808080);  // grey50 — the `@` separator
@@ -120,13 +126,16 @@ auto DefaultDarkAnsi() -> Theme {
   t.good        = ftxui::Color::GreenLight;
   t.warn        = ftxui::Color::YellowLight;
   t.bad         = ftxui::Color::RedLight;
-  t.dim         = ftxui::Color::GrayDark;
-  t.emphasis    = ftxui::Color::White;
+  // No grey at all: colours 0, 7, 8 and 15 are whatever the terminal
+  // theme says, and each of them is some theme's background. Colour 8
+  // ("bright black", GrayDark) is the background of Solarized dark.
+  t.dim         = ftxui::Color::Default;
+  t.emphasis    = ftxui::Color::Default;
   t.info        = ftxui::Color::CyanLight;
-  t.border      = ftxui::Color::GrayLight;
+  t.border      = ftxui::Color::Default;
   t.accent      = ftxui::Color::CyanLight;
   t.prompt_user = ftxui::Color::MagentaLight;
-  t.prompt_at   = ftxui::Color::GrayDark;
+  t.prompt_at   = ftxui::Color::Default;
   t.prompt_host = ftxui::Color::CyanLight;
   return t;
 }
@@ -248,13 +257,15 @@ auto DefaultLightAnsi() -> Theme {
   t.good        = ftxui::Color::Green;
   t.warn        = ftxui::Color::Yellow;
   t.bad         = ftxui::Color::Red;
-  t.dim         = ftxui::Color::GrayLight;
-  t.emphasis    = ftxui::Color::Black;
+  // No grey, for the reason DefaultDarkAnsi gives: colour 7
+  // (GrayLight) on a light terminal is the background or next to it.
+  t.dim         = ftxui::Color::Default;
+  t.emphasis    = ftxui::Color::Default;
   t.info        = ftxui::Color::Blue;
-  t.border      = ftxui::Color::GrayDark;
+  t.border      = ftxui::Color::Default;
   t.accent      = ftxui::Color::Blue;
   t.prompt_user = ftxui::Color::Magenta;
-  t.prompt_at   = ftxui::Color::GrayLight;
+  t.prompt_at   = ftxui::Color::Default;
   t.prompt_host = ftxui::Color::Blue;
   return t;
 }
@@ -285,6 +296,33 @@ auto PickTheme(const TerminalCaps &caps, bool prefer_light) -> Theme {
     return DefaultDarkAnsi();
   }
   return truecolor ? DefaultDarkTrueColor() : DefaultDarkAnsi();
+}
+
+auto MutedXterm(ColorDepth depth) -> std::optional<int> {
+  if (depth == ColorDepth::Ansi256 || depth == ColorDepth::TrueColor) {
+    return kMutedXterm;
+  }
+  return std::nullopt;
+}
+
+auto MutedColor(ColorDepth depth) -> ftxui::Color {
+  if (!MutedXterm(depth)) return ftxui::Color::Default;
+  return ftxui::Color::Palette256::Grey50;
+}
+
+auto MutedSgr(ColorDepth depth) -> std::string {
+  const auto index = MutedXterm(depth);
+  if (!index) return "";
+  return std::format("\x1b[38;5;{}m", *index);
+}
+
+auto ForDepth(Theme theme, ColorDepth depth) -> Theme {
+  if (MutedXterm(depth)) return theme;
+  theme.dim = ftxui::Color::Default;
+  theme.border = ftxui::Color::Default;
+  theme.emphasis = ftxui::Color::Default;
+  theme.prompt_at = ftxui::Color::Default;
+  return theme;
 }
 
 auto FgAnsi(ftxui::Color c) -> std::string {
