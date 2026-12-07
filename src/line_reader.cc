@@ -12,6 +12,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <format>
+#include <functional>
 #include <iostream>
 #include <optional>
 #include <sstream>
@@ -221,6 +222,10 @@ class ReplxxReader : public LineReader {
 
   auto SetHelp(HelpFn fn) -> void override {
     help_fn_ = std::move(fn);
+  }
+
+  auto SetOverview(std::function<std::string()> fn) -> void override {
+    overview_fn_ = std::move(fn);
   }
 
  private:
@@ -477,8 +482,6 @@ class ReplxxReader : public LineReader {
         preceding.pop_back();
       }
     }
-    auto candidates = help_fn_(preceding, partial);
-
     // Lead with CR + ESC[K so the overlay starts at column
     // 0 and the prompt line we were typing on gets cleared
     // before the block; replxx redraws the prompt + buffer
@@ -487,18 +490,50 @@ class ReplxxReader : public LineReader {
     // orphan.
     std::string block;
     block += "\r\x1b[K\n";
+    // Nothing typed yet: `?` is the question `help` answers, and it
+    // gets the same answer rather than every first word there is.
+    if (preceding.empty() && partial.empty() && overview_fn_) {
+      block += overview_fn_();
+      rx_.print("%s", block.c_str());
+      return;
+    }
+    auto candidates = help_fn_(preceding, partial);
     if (candidates.empty()) {
       block += "  (no candidates)\n";
     } else {
+      int width = 80;
+      struct winsize ws {};
+      if (::ioctl(STDOUT_FILENO, TIOCGWINSZ, &ws) == 0 &&
+          ws.ws_col > 0) {
+        width = ws.ws_col;
+      }
       std::size_t w = 4;
       for (const auto &c : candidates) {
         w = std::max(w, c.name.size());
       }
+      // A description longer than the line would wrap under the
+      // names; it is cut instead, and `help <command>` has all of it.
+      const std::size_t used = 2 + w + 3;
+      const std::size_t room =
+          static_cast<std::size_t>(width) > used + 4
+              ? static_cast<std::size_t>(width) - used - 1
+              : 0;
       for (const auto &c : candidates) {
         block += "  ";
         block += c.name;
         block += std::string(w - c.name.size() + 3, ' ');
-        block += c.help;
+        if (room > 0 && c.help.size() > room) {
+          // Cut between characters, not inside one.
+          std::size_t cut = room - 3;
+          while (cut > 0 &&
+                 (static_cast<unsigned char>(c.help[cut]) & 0xC0) ==
+                     0x80) {
+            --cut;
+          }
+          block += c.help.substr(0, cut) + "...";
+        } else {
+          block += c.help;
+        }
         block += '\n';
       }
     }
@@ -508,6 +543,7 @@ class ReplxxReader : public LineReader {
   replxx::Replxx rx_;
   CompletionFn completion_fn_;
   HelpFn help_fn_;
+  std::function<std::string()> overview_fn_;
   bool no_color_ = false;
   replxx::Replxx::Color hint_color_ = replxx::Replxx::Color::DEFAULT;
   // zsh-style completion-menu state (see MenuStep).

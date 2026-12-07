@@ -102,6 +102,15 @@ class LineReader {
   /// Install the `?` inline-help callback. No-op for readers that
   /// can't bind individual keys.
   virtual auto SetHelp(HelpFn fn) -> void = 0;
+
+  /// Install what `?` prints on an EMPTY line: the same overview that
+  /// `help` prints, so that the two first things an operator tries
+  /// give one answer. Without it `?` on an empty line lists every
+  /// first word through the HelpFn. No-op by default.
+  /// @param fn Returns the text, lines ending in `\n`.
+  virtual auto SetOverview(std::function<std::string()> fn) -> void {
+    (void)fn;
+  }
 };
 
 /// Construct the best available line reader. Prefers readline when

@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "einheit/cli/command_tree.h"
+#include "einheit/cli/help.h"
 #include "einheit/cli/history_explorer.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/schema.h"
@@ -59,6 +60,15 @@ class ProductAdapter {
 
   /// Commands this adapter contributes to the tree.
   virtual auto Commands() const -> std::vector<CommandSpec> = 0;
+
+  /// The groups `help` with no argument shows, in order, for the
+  /// commands that name one in `CommandSpec::group` and carry an
+  /// `overview` rank. The default is none, and `help` then lists the
+  /// first words of the tree with how many commands each has.
+  /// @returns The product's help groups.
+  virtual auto HelpGroups() const -> std::vector<help::Group> {
+    return {};
+  }
 
   /// Which verbs the history explorer may use to reach this
   /// product's commit records, and how to read the listing they
