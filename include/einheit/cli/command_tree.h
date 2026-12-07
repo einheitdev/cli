@@ -100,6 +100,25 @@ struct CommandSpec {
   /// says so here rather than declaring a row of optional arguments
   /// that mean nothing individually.
   bool variadic = false;
+  /// Which group of `help` this command is listed under: the `id` of
+  /// one of the groups the adapter returns from `HelpGroups()`. Empty
+  /// means none, and such a command is listed under "Other".
+  std::string group;
+  /// Where this command stands in `help` with no argument. 0 keeps it
+  /// out of that overview; otherwise the commands of a group are
+  /// shown lowest first. The overview is one screen, so a product
+  /// marks the dozen or so commands an operator reaches for and
+  /// leaves the rest to `help <word>`.
+  int overview = 0;
+  /// One short line for lists (the overview, `help <word>`, `?`).
+  /// Empty means the first sentence of `help`.
+  std::string brief;
+  /// The usage line, where the generated one (the path, then every
+  /// argument by name) would hide a grammar: `set rule <zone>
+  /// allow|drop [tcp|udp] [<port>...]`. Empty means generated.
+  std::string usage;
+  /// Whole command lines that work, shown by `help <command>`.
+  std::vector<std::string> examples;
 };
 
 /// Registry of all commands known to this CLI invocation. Populated

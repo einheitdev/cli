@@ -27,6 +27,7 @@ set(_cli_core_sources
   src/audit.cc
   src/adapter_contract.cc
   src/fuzzy.cc
+  src/help.cc
   src/net_parse.cc
   src/target_config.cc
   src/workstation_state.cc

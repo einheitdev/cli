@@ -4,7 +4,11 @@
 
 #include "einheit/cli/globals.h"
 
+#include <format>
+#include <string>
 #include <utility>
+
+#include "einheit/cli/help.h"
 
 namespace einheit::cli {
 namespace {
@@ -44,6 +48,19 @@ auto WithArg(CommandSpec s, std::string name, std::string help,
   a.help = std::move(help);
   a.required = required;
   s.args.push_back(std::move(a));
+  return s;
+}
+
+// `help` and `?`: one grammar, said once.
+auto HelpSpec(std::string path, std::string help) -> CommandSpec {
+  CommandSpec s = Make(std::move(path), "", std::move(help));
+  s.usage = std::format("{0} | {0} <word>... | {0} all", s.path);
+  s.examples = {
+      s.path,
+      std::format("{} show", s.path),
+      std::format("{} show schema", s.path),
+      std::format("{} all", s.path),
+  };
   return s;
 }
 
@@ -88,13 +105,16 @@ auto RegisterCoreGlobals(CommandTree &tree)
       // one command that says what its own keys are.
       Make("show schema", "",
            "List every configurable path with type + help"),
-      Make("help", "", "Show help for a command or topic"),
+      HelpSpec("help",
+               "Where to start, the commands that start with a word, "
+               "or one command with its arguments and an example"),
       // `?` is what an operator types first, and the shell used to
       // answer "no matching command" — the one answer that reads as
       // "you are using this wrong" at the exact moment they are
       // asking what the right way is.
-      Make("?", "", "Show help for a command or topic (same as "
-                    "`help`)"),
+      HelpSpec("?",
+               "The same as `help`. Typed in the middle of a line it "
+               "shows what can come next"),
       Make("exit", "", "Exit the shell"),
       Make("quit", "", "Exit the shell"),
       WithArg(Make("history", "",
@@ -137,8 +157,10 @@ auto RegisterCoreGlobals(CommandTree &tree)
            "Show the service's systemd status (local only)"),
   };
 
-  for (const auto &g : core) {
-    if (auto r = Register(tree, g); !r) {
+  for (auto g : core) {
+    // `help show` lists these apart from the product's own.
+    g.group = help::kShellGroup;
+    if (auto r = Register(tree, std::move(g)); !r) {
       return std::unexpected(r.error());
     }
   }

@@ -48,6 +48,7 @@ GoogleTest.
   - `render/terminal_caps.h`, `render/table.h` — semantic cells
   - `schema.h`, `command_tree.h`, `adapter.h` — schema / dispatch
   - `shell.h`, `history.h`, `aliases.h`, `auth.h`, `audit.h`
+  - `help.h` — what `help` says, as pure functions of the command tree: the one-screen overview (groups from `ProductAdapter::HelpGroups()`, commands from `CommandSpec::group` / `overview`), `help <word>` listings, the per-command page, and the suggestion for a word nothing starts with. `render/theme.h` `kMutedXterm` is the only grey muted text may use; never ANSI colour 8
   - `history.h` — the per-user journal: durable append, the commit join, redaction at capture. `redact.h` decides what is secret; `history_explorer.h` is the full-screen browser over it (pure model + a thin FTXUI drawing).
   - `confd/commit_reply.h` — the ONE place that knows how a commit id travels on the wire, writer and reader together
   - `confd/configure_reply.h` — the same for a `configure` reply: the session id is the FIRST LINE, and a takeover's displaced holder / stash name travel on the lines after it
