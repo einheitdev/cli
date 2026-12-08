@@ -48,7 +48,11 @@ auto EncodeRequest(const Request &req)
     msgpack::sbuffer sbuf;
     msgpack::packer<msgpack::sbuffer> pk(&sbuf);
 
-    pk.pack_map(7);
+    // `flags` last and always: a decoder from before it was carried
+    // skips a key it does not know, and one from after reads a
+    // request without it as having none. Until it was carried here a
+    // client could set Request::flags and the daemon never saw them.
+    pk.pack_map(8);
     pk.pack(std::string("envelope_version"));
     pk.pack(req.envelope_version);
     pk.pack(std::string("id"));
@@ -67,6 +71,12 @@ auto EncodeRequest(const Request &req)
     pk.pack(req.command);
     pk.pack(std::string("args"));
     pk.pack(req.args);
+    pk.pack(std::string("flags"));
+    pk.pack_map(static_cast<std::uint32_t>(req.flags.size()));
+    for (const auto &[name, value] : req.flags) {
+      pk.pack(name);
+      pk.pack(value);
+    }
 
     const auto *bytes =
         reinterpret_cast<const std::uint8_t *>(sbuf.data());
@@ -109,6 +119,17 @@ auto DecodeRequest(std::span<const std::uint8_t> bytes)
         kv.val.convert(out.command);
       } else if (key == "args") {
         kv.val.convert(out.args);
+      } else if (key == "flags") {
+        if (kv.val.type == msgpack::type::MAP) {
+          for (std::uint32_t f = 0; f < kv.val.via.map.size; ++f) {
+            const auto &fv = kv.val.via.map.ptr[f];
+            std::string name;
+            std::string value;
+            fv.key.convert(name);
+            fv.val.convert(value);
+            out.flags[std::move(name)] = std::move(value);
+          }
+        }
       }
     }
     if (out.envelope_version != kEnvelopeVersion) {

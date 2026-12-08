@@ -65,4 +65,31 @@ TEST(Envelope, ResponseErrorRoundTrip) {
   EXPECT_EQ(decoded->error->hint, "check role");
 }
 
+// A request's flags reach the daemon. They were a field of the
+// envelope that the codec never wrote, so a client could set them and
+// a daemon that decided by them (f-confd's commit guard) decided as
+// if nothing had been said.
+TEST(Envelope, RequestFlagsAreCarried) {
+  Request req;
+  req.id = "r1";
+  req.command = "commit_confirmed";
+  req.args = {"5"};
+  req.flags = {{"comment", "ticket 12: a longer window"},
+               {"evidence", R"({"reviewed":true,"document":"system"})"}};
+  auto bytes = EncodeRequest(req);
+  ASSERT_TRUE(bytes.has_value());
+  auto decoded = DecodeRequest(*bytes);
+  ASSERT_TRUE(decoded.has_value());
+  EXPECT_EQ(decoded->flags, req.flags);
+  EXPECT_EQ(decoded->args, req.args);
+
+  // None set is none read.
+  Request bare;
+  bare.id = "r2";
+  bare.command = "show_status";
+  auto plain = DecodeRequest(*EncodeRequest(bare));
+  ASSERT_TRUE(plain.has_value());
+  EXPECT_TRUE(plain->flags.empty());
+}
+
 }  // namespace einheit::cli::protocol
