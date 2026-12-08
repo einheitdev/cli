@@ -1678,6 +1678,18 @@ auto HandleShowStatus(Runtime::Impl &d, const protocol::Request &req)
         "confirm_pending=yes\nconfirm_commit={}\n"
         "confirm_seconds_remaining={}\nconfirm_rollback_to={}\n",
         d.pending.pending_commit, remaining_s, d.pending.rollback_to);
+    // Whose change it is, as its commit records it: a client that did
+    // not make the change (a web console showing one made at the CLI)
+    // can say who did. Only a name's own characters.
+    for (const auto &c : d.history) {
+      if (c.id != d.pending.pending_commit) continue;
+      std::string author;
+      for (const char ch : c.author) {
+        if (static_cast<unsigned char>(ch) >= 0x20 && ch != 0x7f) author += ch;
+      }
+      if (!author.empty()) txt += std::format("confirm_author={}\n", author);
+      break;
+    }
     // What is watching this window, and what it last saw. An operator
     // deciding whether to `confirm` by hand needs the reason, not just
     // the countdown — "the counter has not moved" and "the unit

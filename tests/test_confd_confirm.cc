@@ -167,6 +167,8 @@ TEST(ConfdConfirm, CountdownQueryableFromStatus) {
   const auto body = DataString(status);
   EXPECT_NE(body.find("confirm_pending=yes"), std::string::npos) << body;
   EXPECT_NE(body.find("confirm_seconds_remaining="), std::string::npos);
+  // And whose change it is.
+  EXPECT_NE(body.find("confirm_author=root\n"), std::string::npos) << body;
 
   // Clean up so the 60s timer doesn't linger (destructor joins anyway).
   rt.HandleRequest(Req("confirm"));
