@@ -38,6 +38,7 @@ set(_cli_core_sources
   src/editor.cc
   src/line_reader.cc
   src/locked_sandbox.cc
+  src/locked_policy.cc
   src/signals.cc
   src/supervisor.cc
 )

@@ -40,6 +40,7 @@
 #include "einheit/cli/history.h"
 #include "einheit/cli/history_explorer.h"
 #include "einheit/cli/line_reader.h"
+#include "einheit/cli/locked_policy.h"
 #include "einheit/cli/redact.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/banner.h"
@@ -1159,7 +1160,11 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
   if (!s.locked) {
     if (auto a = LoadAliases(s.caller.user); a) aliases = *a;
   }
-  if (const auto yaml_path = DefaultYamlPath(); !yaml_path.empty()) {
+  // Locked: no alias file at all. A locked CLI may run as another
+  // user's HOME (a web terminal runs as root), and an alias is a line
+  // the CLI runs.
+  if (const auto yaml_path = s.locked ? std::string() : DefaultYamlPath();
+      !yaml_path.empty()) {
     if (std::filesystem::exists(yaml_path)) {
       if (auto y = LoadAliasesYaml(yaml_path,
                                    /*allow_includes=*/!s.locked);
@@ -1383,6 +1388,15 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
       }
       render::RenderError("parse", msg, hint, renderer);
       continue;
+    }
+
+    // Locked: the shell's own commands that reach outside the CLI
+    // (locked_policy.h).
+    if (s.locked) {
+      if (auto why = LockedRefusal(parsed->spec->path, parsed->args)) {
+        render::RenderError(parsed->spec->path, *why, "", renderer);
+        continue;
+      }
     }
 
     // Destructive verbs get a yellow confirmation prompt.
@@ -1697,7 +1711,9 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
             st = *prior;
           }
           st.show_status_bar = s.show_status_bar;
-          (void)workstation::Save(workstation::DefaultPath(), st);
+          if (!s.locked) {
+            (void)workstation::Save(workstation::DefaultPath(), st);
+          }
           std::cout << std::format(
               "  statusbar → {}\n",
               s.show_status_bar ? "on" : "off");
@@ -1749,7 +1765,9 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
               st = *prior;
             }
             st.active_theme = name;
-            (void)workstation::Save(workstation::DefaultPath(), st);
+            if (!s.locked) {
+              (void)workstation::Save(workstation::DefaultPath(), st);
+            }
             std::cout << std::format("  theme → `{}`\n", name);
           }
         }
