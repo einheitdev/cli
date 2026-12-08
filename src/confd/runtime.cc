@@ -165,6 +165,10 @@ struct Runtime::Impl {
   std::shared_ptr<const HealthRegistry> health;
   std::chrono::milliseconds health_timeout{std::chrono::seconds(60)};
   std::chrono::milliseconds health_interval{std::chrono::seconds(5)};
+  // The product's own verbs and its say over every requested apply
+  // (RuntimeOptions::verbs, RuntimeOptions::commit_guard).
+  std::unordered_map<std::string, ProductVerb> verbs;
+  CommitGuard commit_guard;
   // Bumped every time a window is armed. A worker compares it on every
   // wakeup and exits when it is stale, which is how a check belonging
   // to a window that has already been confirmed, superseded or
@@ -724,6 +728,19 @@ auto LockLostResponse(Runtime::Impl &d, const protocol::Request &req,
       std::move(hint));
 }
 
+// The product's refusal of a requested apply, or nothing. Asked after
+// the request is known to be well formed and to hold the lock, and
+// before the backend is touched.
+auto GuardRefusal(Runtime::Impl &d, const protocol::Request &req,
+                  const std::string &what, const CommitAsk &ask)
+    -> std::optional<protocol::Response> {
+  if (!d.commit_guard) return std::nullopt;
+  auto no = d.commit_guard(req, ask);
+  if (!no) return std::nullopt;
+  d.Emit(req, what, false, "refused: " + no->code);
+  return ErrorResponse(req, no->code, no->message, no->hint);
+}
+
 auto HandleCommit(Runtime::Impl &d, const protocol::Request &req)
     -> protocol::Response {
   if (!d.active) {
@@ -732,6 +749,7 @@ auto HandleCommit(Runtime::Impl &d, const protocol::Request &req)
                          "nothing to commit — run `configure`");
   }
   if (!StillHoldsLock(d)) return LockLostResponse(d, req, "commit");
+  if (auto no = GuardRefusal(d, req, "commit", {})) return *no;
   // Collected BEFORE the apply, because after it the candidate is the
   // running configuration and there is nothing left to compare.
   const auto warnings = d.backend.Warnings(d.active->candidate);
@@ -784,6 +802,12 @@ auto HandleCommitConfirmed(Runtime::Impl &d, const protocol::Request &req)
   }
   if (!StillHoldsLock(d)) {
     return LockLostResponse(d, req, "commit confirmed");
+  }
+  if (auto no = GuardRefusal(d, req, "commit confirmed",
+                             {.confirmed = true,
+                              .automatic = false,
+                              .window = req.args[0]})) {
+    return *no;
   }
   auto applied = ApplyAndRecord(d, req, d.active->candidate, d.active->author);
   if (!applied) {
@@ -981,6 +1005,12 @@ auto HandleCommitAuto(Runtime::Impl &d, const protocol::Request &req)
                          "nothing was applied");
   }
   if (!StillHoldsLock(d)) return LockLostResponse(d, req, "commit auto");
+  if (auto no = GuardRefusal(d, req, "commit auto",
+                             {.confirmed = true,
+                              .automatic = true,
+                              .window = req.args[0]})) {
+    return *no;
+  }
   auto applied = ApplyAndRecord(d, req, d.active->candidate, d.active->author);
   if (!applied) {
     d.Emit(req, "commit auto", false, "apply failed");
@@ -1098,6 +1128,26 @@ auto HandleRollback(Runtime::Impl &d, const protocol::Request &req,
     return r;
   }
   if (mode == "previous") {
+    // With a confirm window open, "previous" is what the window goes
+    // back to, which the deadline would restore by itself: the same
+    // target, now. That includes the first commit a box ever saw,
+    // whose way back is no recorded commit but the configuration the
+    // daemon found (an empty candidate, as in AutoRevert). Without
+    // this the one change nobody could take back at once was the
+    // first one, on a box nobody yet knows how to reach.
+    if (d.pending.armed) {
+      CommitRecord target;
+      target.id = d.pending.rollback_to;
+      if (target.id != 0) {
+        for (const auto &c : d.history) {
+          if (c.id == target.id) {
+            target.candidate = c.candidate;
+            break;
+          }
+        }
+      }
+      return RollbackTo(d, req, target, "rollback previous");
+    }
     if (d.history.size() < 2) {
       d.Emit(req, "rollback previous", false, "no previous commit");
       return ErrorResponse(req, "not_found",
@@ -1786,6 +1836,8 @@ Runtime::Runtime(ConfigBackend &backend, RuntimeOptions opts)
   impl_->health = std::move(opts.health);
   impl_->health_timeout = opts.health_timeout;
   impl_->health_interval = opts.health_interval;
+  impl_->verbs = std::move(opts.verbs);
+  impl_->commit_guard = std::move(opts.commit_guard);
 
   // Recover durable state if a state dir is configured and holds a
   // prior run. Persisted running/history is the authority (it survives
@@ -2111,6 +2163,13 @@ auto Runtime::HandleRequest(const protocol::Request &req)
   if (req.command == "describe" || req.command == "shell_enter" ||
       req.command == "shell_exit") {
     protocol::Response r;
+    r.id = req.id;
+    return r;
+  }
+
+  // The product's own verbs, last: none of the above can be replaced.
+  if (const auto it = d.verbs.find(req.command); it != d.verbs.end()) {
+    auto r = it->second(req);
     r.id = req.id;
     return r;
   }

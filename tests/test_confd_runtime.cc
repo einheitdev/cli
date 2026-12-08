@@ -284,5 +284,140 @@ TEST(ConfdRuntime, ABackendWithNothingToSayAddsNoWarningLines) {
       << DataString(commit);
 }
 
+// A product verb: what the framework does not know is the product's
+// to answer, and nothing of the framework's own can be replaced.
+TEST(ConfdRuntime, AProductVerbIsAnsweredAndCannotShadowTheFrameworks) {
+  MemoryBackend backend(EmptySchema());
+  RuntimeOptions opts;
+  int staged = 0;
+  int shadowed = 0;
+  opts.verbs["stage_text"] = [&](const protocol::Request &req) {
+    ++staged;
+    protocol::Response r;
+    const std::string body =
+        "digest=" + (req.args.empty() ? std::string("none") : req.args[0]);
+    r.data.assign(body.begin(), body.end());
+    return r;
+  };
+  opts.verbs["configure"] = [&](const protocol::Request &) {
+    ++shadowed;
+    return protocol::Response{};
+  };
+  Runtime rt(backend, opts);
+
+  auto req = Req("stage_text", {"abc"});
+  req.id = "the-id";
+  const auto got = rt.HandleRequest(req);
+  EXPECT_EQ(got.status, protocol::ResponseStatus::Ok);
+  EXPECT_EQ(DataString(got), "digest=abc");
+  // The reply answers the request that asked, whatever the handler
+  // left in the id.
+  EXPECT_EQ(got.id, "the-id");
+  EXPECT_EQ(staged, 1);
+
+  const auto sid = Configure(rt);
+  EXPECT_FALSE(sid.empty());
+  EXPECT_EQ(shadowed, 0);
+
+  const auto unknown = rt.HandleRequest(Req("no_such_verb"));
+  EXPECT_EQ(unknown.status, protocol::ResponseStatus::Error);
+}
+
+// The commit guard: the product's say over every apply a client asks
+// for, before the backend is touched.
+TEST(ConfdRuntime, TheCommitGuardRefusesBeforeAnythingIsApplied) {
+  MemoryBackend backend(EmptySchema());
+  RuntimeOptions opts;
+  std::vector<CommitAsk> asked;
+  bool refuse = true;
+  opts.commit_guard = [&](const protocol::Request &req, const CommitAsk &ask)
+      -> std::optional<protocol::ResponseError> {
+    asked.push_back(ask);
+    if (!refuse) return std::nullopt;
+    const auto it = req.flags.find("comment");
+    if (it != req.flags.end() && !it->second.empty()) return std::nullopt;
+    return protocol::ResponseError{"change_rule", "say what it is for",
+                                   "set the comment"};
+  };
+  Runtime rt(backend, opts);
+  const auto sid = Configure(rt);
+  ASSERT_EQ(rt.HandleRequest(Req("set", {"hostname", "a"}, sid)).status,
+            protocol::ResponseStatus::Ok);
+
+  const auto plain = rt.HandleRequest(Req("commit", {}, sid));
+  ASSERT_EQ(plain.status, protocol::ResponseStatus::Error);
+  EXPECT_EQ(plain.error->code, "change_rule");
+  EXPECT_EQ(plain.error->message, "say what it is for");
+  EXPECT_EQ(plain.error->hint, "set the comment");
+  EXPECT_EQ(backend.ApplyCount(), 0);
+  EXPECT_EQ(rt.HistorySize(), 0u);
+  ASSERT_EQ(asked.size(), 1u);
+  EXPECT_FALSE(asked[0].confirmed);
+
+  const auto confirmed = rt.HandleRequest(Req("commit_confirmed", {"3"}, sid));
+  ASSERT_EQ(confirmed.status, protocol::ResponseStatus::Error);
+  EXPECT_EQ(backend.ApplyCount(), 0);
+  EXPECT_FALSE(rt.PendingConfirmState().armed);
+  ASSERT_EQ(asked.size(), 2u);
+  EXPECT_TRUE(asked[1].confirmed);
+  EXPECT_FALSE(asked[1].automatic);
+  EXPECT_EQ(asked[1].window, "3");
+
+  // The session and its candidate are still there: say what was
+  // missing and the same commit goes through.
+  auto with = Req("commit_confirmed", {"3"}, sid);
+  with.flags["comment"] = "ticket 12";
+  const auto ok = rt.HandleRequest(with);
+  ASSERT_EQ(ok.status, protocol::ResponseStatus::Ok);
+  EXPECT_EQ(backend.ApplyCount(), 1);
+  EXPECT_TRUE(rt.PendingConfirmState().armed);
+
+  // Ways out of a change are never the guard's to refuse.
+  refuse = true;
+  const auto before = asked.size();
+  EXPECT_EQ(rt.HandleRequest(Req("confirm")).status,
+            protocol::ResponseStatus::Ok);
+  EXPECT_EQ(asked.size(), before);
+}
+
+// A request that could never have been applied is refused for what is
+// wrong with it, and the guard is not asked about it.
+TEST(ConfdRuntime, TheCommitGuardIsNotAskedAboutAMalformedCommit) {
+  MemoryBackend backend(EmptySchema());
+  RuntimeOptions opts;
+  int asked = 0;
+  opts.commit_guard = [&](const protocol::Request &, const CommitAsk &)
+      -> std::optional<protocol::ResponseError> {
+    ++asked;
+    return std::nullopt;
+  };
+  Runtime rt(backend, opts);
+  EXPECT_EQ(rt.HandleRequest(Req("commit")).error->code, "no_session");
+  const auto sid = Configure(rt);
+  EXPECT_EQ(rt.HandleRequest(Req("commit_confirmed", {"0"}, sid)).error->code,
+            "bad_args");
+  EXPECT_EQ(asked, 0);
+}
+
+// The first commit a box ever saw, applied with a window, can be
+// taken back at once and not only by its deadline.
+TEST(ConfdRuntime, TheFirstConfirmedCommitCanBeRolledBackNow) {
+  MemoryBackend backend(EmptySchema());
+  Runtime rt(backend);
+  const auto sid = Configure(rt);
+  ASSERT_EQ(rt.HandleRequest(Req("set", {"hostname", "a"}, sid)).status,
+            protocol::ResponseStatus::Ok);
+  ASSERT_EQ(rt.HandleRequest(Req("commit_confirmed", {"5"}, sid)).status,
+            protocol::ResponseStatus::Ok);
+  EXPECT_EQ(backend.DeviceState()["hostname"], "a");
+  ASSERT_TRUE(rt.PendingConfirmState().armed);
+
+  const auto back = rt.HandleRequest(Req("rollback_previous"));
+  ASSERT_EQ(back.status, protocol::ResponseStatus::Ok)
+      << (back.error ? back.error->message : "");
+  EXPECT_TRUE(backend.DeviceState().empty());
+  EXPECT_FALSE(rt.PendingConfirmState().armed);
+}
+
 }  // namespace
 }  // namespace einheit::cli::confd

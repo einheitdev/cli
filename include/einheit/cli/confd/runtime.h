@@ -17,9 +17,11 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "einheit/cli/audit.h"
@@ -32,6 +34,26 @@
 #include "einheit/cli/protocol/envelope.h"
 
 namespace einheit::cli::confd {
+
+/// One product verb's handler (RuntimeOptions::verbs).
+using ProductVerb =
+    std::function<protocol::Response(const protocol::Request &)>;
+
+/// What kind of apply a commit guard is asked about.
+struct CommitAsk {
+  /// True for `commit confirmed` and `commit auto`: the apply opens a
+  /// window and goes back by itself unless it is confirmed.
+  bool confirmed = false;
+  /// True for `commit auto`: a health check confirms.
+  bool automatic = false;
+  /// The window as the client wrote it (minutes, possibly a
+  /// fraction). Empty for a plain commit.
+  std::string window;
+};
+
+/// See RuntimeOptions::commit_guard.
+using CommitGuard = std::function<std::optional<protocol::ResponseError>(
+    const protocol::Request &, const CommitAsk &)>;
 
 /// Construction-time options for a Runtime.
 struct RuntimeOptions {
@@ -75,6 +97,27 @@ struct RuntimeOptions {
   /// five-minute window confirms, and a single reading would have
   /// rolled that box back.
   std::chrono::milliseconds health_interval{std::chrono::seconds(5)};
+  /// Product verbs: commands this runtime does not know itself, each
+  /// with the function that answers it. Looked up only after every
+  /// verb of the framework's own, so a product can add to the surface
+  /// and cannot replace any of it. Called with the runtime's lock
+  /// held: a handler must not call back into the Runtime.
+  ///
+  /// What it is for: a client that may reach the daemon's socket and
+  /// may not write the product's files hands the daemon the text
+  /// instead (f's `stage_system`), and the daemon decides what of it
+  /// is kept.
+  std::unordered_map<std::string, ProductVerb> verbs;
+  /// Asked before every apply a client requests (`commit`, `commit
+  /// confirmed`, `commit auto`), with the request and what kind of
+  /// apply it is. An answer is the refusal: nothing is applied, the
+  /// session and its candidate stay. Empty: every commit is let
+  /// through, as before the hook existed.
+  ///
+  /// Not asked for `confirm`, a rollback or the deadline's revert:
+  /// those are ways out of a change, and a rule that refused one would
+  /// leave the box running what nobody may confirm.
+  CommitGuard commit_guard;
 };
 
 /// What a boot-time apply did.
