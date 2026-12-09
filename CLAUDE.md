@@ -55,6 +55,7 @@ GoogleTest.
   - `confd/edit_lock.h` — the durable configure-mode lock. Liveness is asked of the CLIENT (pid + start ticks + host), three-valued, because a daemon-hosted confd's own pid is alive by definition. Design note: `docs/EDIT_LOCK.md`
   - `pipes.h` — output filters after any command (`show x | grep up | less`): splitting a line at its unquoted `|`, checking each filter, applying it to the captured text. Pure; the shell's `PipeCapture` (src/shell.cc) does the capturing. `render/line_marks.h` is how a filter knows a table's header and an error from data: the renderer marks those lines while a pipe captures, and only then
   - `pager_view.h` — the built-in pager (`| less`, and long output in a locked session or after `pager builtin`): pure model + a thin FTXUI drawing, like `history_explorer.h`. `CommandSpec::interactive` marks a command whose output cannot be piped
+  - `render/no_cursor_query.h`: wrap a full-screen FTXUI loop in `ScopedNoCursorQuery` so it neither asks the terminal for its cursor shape nor sets one on the way out: a late answer is typed at the prompt as `1$r1 q` (a web terminal replaying its scrollback answers again). The pager and `history explore` use it; so should a product's own full-screen view
   - `editor.h` — which editor an operator gets. Per-user preference at `~/.einheit/editor.yaml`, beside `theme.yaml`/`aliases.yaml`; every list it produces is probed, never shipped
   - `error.h` — `Error<E>` template paired with `std::expected`
 - `src/` — implementations mirror headers

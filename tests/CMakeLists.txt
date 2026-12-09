@@ -71,6 +71,7 @@ einheit_add_test(test_lifecycle_fuzz)
 einheit_add_test(test_docs)
 einheit_add_test(test_pipes)
 einheit_add_test(test_pager_view)
+einheit_add_test(test_no_cursor_query)
 
 # --locked mode coverage — links the example adapter so the
 # dispatch tests can register globals against a real adapter tree.

@@ -9,6 +9,7 @@ add_library(cli_render_obj OBJECT
   src/render/confirm.cc
   src/render/pager.cc
   src/render/line_marks.cc
+  src/render/no_cursor_query.cc
   src/render/theme.cc
   src/render/foreground.cc
 )

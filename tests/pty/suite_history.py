@@ -27,6 +27,11 @@ USER = "confd-local"
 # A credential nobody types by accident, so finding it in a file means
 # what it says.
 SECRET = "Zq7-tr0ub4dor-XK"
+# FTXUI asks the terminal for its cursor shape (DECRQSS) and sets one on
+# the way out; the explorer writes neither, or a late answer is typed at
+# the prompt (render/no_cursor_query.h).
+CURSOR_QUERY = "\x1bP$q q\x1b\\"
+CURSOR_RESTORE = "\x1b[1 q"
 
 
 def _shell(home=None, **kw):
@@ -258,11 +263,11 @@ def the_explorer_opens_filters_and_leaves(s):
     # Wait for the title, not for a pause in the output: a slow first
     # frame (ASan, a loaded CI runner) read as silence after 0.15 s, so
     # the check saw a blank screen and failed two runs in three.
-    out = cli.send("history explore\r", 12.0, expect="history —")
-    s.check("the browser draws the history", "history —" in plain(out),
-            out)
-    s.check("and lists a command", "set hostname alpha" in plain(out),
-            out)
+    opened = cli.send("history explore\r", 12.0, expect="history —")
+    s.check("the browser draws the history", "history —" in plain(opened),
+            opened)
+    s.check("and lists a command", "set hostname alpha" in plain(opened),
+            opened)
     cfg = cli.send("c", 1.0)
     s.check("`c` filters to configure mode",
             "filter: configure" in plain(cfg), cfg)
@@ -274,6 +279,9 @@ def the_explorer_opens_filters_and_leaves(s):
     out = cli.send("q", 1.5)
     s.check("q leaves the browser and the shell is alive",
             cli.alive())
+    s.check("it never asked the terminal for its cursor shape",
+            CURSOR_QUERY not in opened + out, opened)
+    s.check("and set none on the way out", CURSOR_RESTORE not in out, out)
     after = plain(cli.run("show env", 1.5))
     s.check("and the shell still answers afterwards",
             "caps" in after or "theme" in after or "target" in after,

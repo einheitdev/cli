@@ -9,7 +9,6 @@
 #include <format>
 #include <iostream>
 #include <map>
-#include <streambuf>
 
 #include <ftxui/component/component.hpp>
 #include <ftxui/component/component_base.hpp>
@@ -20,6 +19,7 @@
 #include <ftxui/screen/terminal.hpp>
 
 #include "einheit/cli/pipes.h"
+#include "einheit/cli/render/no_cursor_query.h"
 
 namespace einheit::cli::pager {
 namespace {
@@ -581,40 +581,6 @@ auto KeyName(const ftxui::Event &e) -> std::string {
   return {};
 }
 
-// FTXUI asks the terminal for its cursor shape when it starts
-// (DECRQSS: ESC P $ q SP q, then ST) and reads the answer in its loop.
-// A pager left before that answer arrives leaves it to the shell's
-// prompt, where it is typed as `1$r1 q`; and a web terminal that
-// replays its scrollback to a reopened drawer answers the question
-// again, long after the pager has gone. The pager restores no cursor
-// shape it changed, because it changes none, so the question is not
-// asked and no shape is set on the way out: this buffer passes
-// everything FTXUI writes but those two.
-class NoCursorQuery : public std::streambuf {
- public:
-  explicit NoCursorQuery(std::streambuf *out) : out_(out) {}
-
- protected:
-  auto overflow(int_type c) -> int_type override {
-    if (traits_type::eq_int_type(c, traits_type::eof())) {
-      return traits_type::not_eof(c);
-    }
-    return out_->sputc(traits_type::to_char_type(c));
-  }
-  auto xsputn(const char *s, std::streamsize n) -> std::streamsize override {
-    const std::string_view chunk(s, static_cast<std::size_t>(n));
-    if (chunk == kQuery || chunk == kRestore) return n;
-    return out_->sputn(s, n);
-  }
-  auto sync() -> int override { return out_->pubsync(); }
-
- private:
-  static constexpr std::string_view kQuery = "\x1bP$q q\x1b\\";
-  // What FTXUI "restores" when it never heard the answer: a block.
-  static constexpr std::string_view kRestore = "\x1b[1 q";
-  std::streambuf *out_;
-};
-
 }  // namespace
 
 auto RunPager(std::string_view content, const render::TerminalCaps &caps,
@@ -721,16 +687,11 @@ auto RunPager(std::string_view content, const render::TerminalCaps &caps,
     return true;
   });
   std::cout << std::flush;
-  NoCursorQuery filter(std::cout.rdbuf());
-  std::streambuf *const previous = std::cout.rdbuf(&filter);
-  try {
-    screen.Loop(app);
-  } catch (...) {
-    std::cout.rdbuf(previous);
-    throw;
-  }
-  std::cout.flush();
-  std::cout.rdbuf(previous);
+  // The pager changes no cursor shape, so it does not ask the terminal
+  // for one: a late answer would be typed at the prompt
+  // (render/no_cursor_query.h).
+  render::ScopedNoCursorQuery quiet;
+  screen.Loop(app);
 }
 
 }  // namespace einheit::cli::pager

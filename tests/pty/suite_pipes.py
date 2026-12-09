@@ -28,6 +28,11 @@ HOOK_BINARY = "build/tests/einheit_hook_shell"
 # first, and switching back is what it does last.
 ALT_ON = "\x1b[?1049h"
 ALT_OFF = "\x1b[?1049l"
+# FTXUI asks the terminal for its cursor shape (DECRQSS) and sets one on
+# the way out. A full-screen view of the framework writes neither: the
+# answer would be typed at the prompt (render/no_cursor_query.h).
+CURSOR_QUERY = "\x1bP$q q\x1b\\"
+CURSOR_RESTORE = "\x1b[1 q"
 
 
 def _shell(args=(), **kw):
@@ -128,9 +133,10 @@ def less_opens_searches_and_leaves(s):
   cli = _shell(rows=12)
   try:
     cli.flush()
-    out = cli.send("show schema | less\r", 8.0, expect="lines 1-")
-    s.check("the pager takes the screen", ALT_ON in out, out)
-    s.check("and says where the reader is", "lines 1-" in plain(out), out)
+    opened = cli.send("show schema | less\r", 8.0, expect="lines 1-")
+    s.check("the pager takes the screen", ALT_ON in opened, opened)
+    s.check("and says where the reader is", "lines 1-" in plain(opened),
+            opened)
     out = cli.send("/unlock\r", 1.5)
     s.check("a search lands on the match",
             "unlock_code" in plain(out), out)
@@ -138,8 +144,12 @@ def less_opens_searches_and_leaves(s):
             "\x1b[27m" in out, out)
     out = cli.send("G", 1.0)
     s.check("G goes to the end", "(END)" in plain(out), out)
-    out = cli.send("q", 2.0, until_prompt=True)
-    s.check("q gives the screen back", ALT_OFF in out, out)
+    quit_out = cli.send("q", 2.0, until_prompt=True)
+    s.check("q gives the screen back", ALT_OFF in quit_out, quit_out)
+    s.check("the pager never asked the terminal for its cursor shape",
+            CURSOR_QUERY not in opened + quit_out, opened)
+    s.check("and set none on the way out",
+            CURSOR_RESTORE not in quit_out, quit_out)
     s.check("and the shell is alive", cli.alive())
     after = plain(cli.run("show schema | count"))
     s.check("and answers the next command", "9 rows" in after, after)

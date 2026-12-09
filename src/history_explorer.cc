@@ -17,6 +17,8 @@
 #include <ftxui/component/screen_interactive.hpp>
 #include <ftxui/dom/elements.hpp>
 
+#include "einheit/cli/render/no_cursor_query.h"
+
 namespace einheit::cli::explorer {
 namespace {
 
@@ -535,6 +537,10 @@ auto RunExplorer(ExplorerModel &m, const Backend &b) -> void {
     return false;
   });
 
+  // The explorer changes no cursor shape, so it does not ask the
+  // terminal for one: a late answer would be typed at the prompt it
+  // returns to (render/no_cursor_query.h).
+  render::ScopedNoCursorQuery quiet;
   screen.Loop(app);
 }
 
