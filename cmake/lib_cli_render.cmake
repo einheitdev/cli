@@ -9,6 +9,7 @@ add_library(cli_render_obj OBJECT
   src/render/confirm.cc
   src/render/pager.cc
   src/render/theme.cc
+  src/render/foreground.cc
 )
 
 target_include_directories(cli_render_obj

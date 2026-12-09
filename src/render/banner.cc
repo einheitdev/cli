@@ -19,6 +19,8 @@
 #include <ftxui/screen/color.hpp>
 #include <ftxui/screen/screen.hpp>
 
+#include "einheit/cli/render/foreground.h"
+
 namespace einheit::cli::render {
 namespace {
 
@@ -100,7 +102,7 @@ auto UnicodeBanner(const BannerInfo &info, std::uint16_t width,
   constexpr int kLogoWidth = 33;
   std::vector<Element> logo_lines;
   for (const char *line : kLogo) {
-    logo_lines.push_back(text(line) | color(theme.accent));
+    logo_lines.push_back(text(line) | Foreground(theme.accent));
   }
 
   auto to_lower = [](std::string s) {
@@ -114,13 +116,13 @@ auto UnicodeBanner(const BannerInfo &info, std::uint16_t width,
   const auto space = name.find(' ');
   if (theme.brand && space != std::string::npos) {
     info_lines.push_back(hbox({
-        text(name.substr(0, space)) | bold | color(*theme.brand),
-        text(name.substr(space)) | bold | color(theme.emphasis),
+        text(name.substr(0, space)) | bold | Foreground(*theme.brand),
+        text(name.substr(space)) | bold | Foreground(theme.emphasis),
     }));
   } else if (theme.brand) {
-    info_lines.push_back(text(name) | bold | color(*theme.brand));
+    info_lines.push_back(text(name) | bold | Foreground(*theme.brand));
   } else {
-    info_lines.push_back(text(name) | bold | color(theme.emphasis));
+    info_lines.push_back(text(name) | bold | Foreground(theme.emphasis));
   }
   info_lines.push_back(
       text(std::format("adapter: {}   version: {}",

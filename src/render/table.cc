@@ -27,6 +27,8 @@
 #include <ftxui/screen/screen.hpp>
 #include <ftxui/screen/terminal.hpp>
 
+#include "einheit/cli/render/foreground.h"
+
 namespace einheit::cli::render {
 namespace {
 
@@ -233,7 +235,7 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
                               t.columns[i].align, n)) |
                 bold;
     if (!caps.force_plain && caps.colors != ColorDepth::None) {
-      h = h | color(theme.emphasis);
+      h = h | Foreground(theme.emphasis);
     }
     header.push_back(std::move(h));
   }
@@ -252,10 +254,10 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
       const auto display = DisplayText(cell, caps);
       Element e = last ? AlignedElement(clip(display), align)
                        : rigid(display, align, n);
-      if (!caps.force_plain &&
-          caps.colors != ColorDepth::None &&
-          cell.semantic != Semantic::Default) {
-        e = e | color(ColorFor(cell.semantic, theme));
+      // Every cell its own colour, the plain ones the terminal's
+      // foreground: the border colour below is for the rules only.
+      if (!caps.force_plain && caps.colors != ColorDepth::None) {
+        e = e | Foreground(ColorFor(cell.semantic, theme));
       }
       if (cell.semantic == Semantic::Emphasis) e = e | bold;
       ftx_row.push_back(std::move(e));
@@ -274,9 +276,8 @@ auto BuildFtxuiTable(const Table &t, const TerminalCaps &caps,
   ftx.SelectRow(0).SeparatorHorizontal(line_style);
   Element out = ftx.Render();
   if (!caps.force_plain && caps.colors != ColorDepth::None) {
-    // Stain the separators with the border colour — cell content
-    // keeps its own colours because FTXUI applies parent decorators
-    // only to undecorated children.
+    // Stain the separators with the border colour. Every cell has a
+    // colour of its own (Foreground above), or it would take this one.
     out = out | color(theme.border);
   }
   return out;
