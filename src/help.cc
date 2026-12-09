@@ -235,8 +235,8 @@ auto FindingMore(const CommandTree &tree) -> std::vector<Row> {
            ? std::string("The commands that start with it")
            : std::format("Commands that start with it: `help {}`", verb)},
       {"", "help <command>", "Its arguments, its role and an example"},
-      {"", "help all", "Every command, in one index"},
-      {"", "<command> | grep", "Filter or page any output: `help pipes`"},
+      // One row for both, so the overview stays one screen.
+      {"", "help all", "All commands; | grep, | less: `help pipes`"},
       {"", "? or Tab", "What can come next here; complete the word"},
   };
 }
