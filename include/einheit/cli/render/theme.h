@@ -69,9 +69,43 @@ auto SolarizedDarkTheme() -> Theme;
 /// hue — good for projectors or accessibility).
 auto HighContrastTheme() -> Theme;
 
-/// Look up a named theme. Known names (case-insensitive): psycho,
-/// psychotropic, ocean, forest, solarized, solarized-dark, contrast,
-/// high-contrast.
+/// The "einheit" theme on a dark terminal: the einheit web console's
+/// own dark palette (assets/console/console.css in einheit-ui), so a
+/// product's CLI reads like the console around it. einheit is ink on
+/// paper, so the logo and prompt glyph are the terminal's own
+/// foreground, not a hue.
+/// @returns Truecolor dark theme.
+auto EinheitDarkTheme() -> Theme;
+
+/// The "einheit" theme on a light terminal: the console's light
+/// palette.
+/// @returns Truecolor light theme.
+auto EinheitLightTheme() -> Theme;
+
+/// The "einheit" theme as ANSI colour indices only. A terminal that
+/// sets its own sixteen colours from the console's palette (the web
+/// console's terminal does, from its CSS) then draws it in exactly
+/// the page's colours, dark or light, and follows the page when it
+/// switches. Muted roles are colour 8, which that terminal maps to
+/// the console's muted grey; at sixteen colours ForDepth turns them
+/// into the terminal's foreground, as it does for any theme.
+/// @returns ANSI theme.
+auto EinheitAnsiTheme() -> Theme;
+
+/// The einheit theme variant that suits this terminal.
+/// @param caps Terminal capabilities.
+/// @param prefer_light The terminal has a light background.
+/// @param palette_terminal The terminal's sixteen colours are the
+///   console's (the web console's terminal): use the ANSI variant
+///   whatever the depth.
+/// @returns EinheitAnsiTheme() for a palette terminal or one without
+///   256 colours, else EinheitLightTheme() or EinheitDarkTheme().
+auto PickEinheitTheme(const TerminalCaps &caps, bool prefer_light,
+                      bool palette_terminal = false) -> Theme;
+
+/// Look up a named theme. Known names (case-insensitive): einheit,
+/// einheit-dark, einheit-light, einheit-ansi, psycho, psychotropic,
+/// ocean, forest, solarized, solarized-dark, contrast, high-contrast.
 /// @param name Theme name.
 /// @returns Populated Theme, or std::nullopt if the name is
 /// unknown.

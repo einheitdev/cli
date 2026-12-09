@@ -1726,6 +1726,10 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
                           render::Priority::Medium);
         const auto descs =
             std::unordered_map<std::string, std::string>{
+                {"einheit", "the web console's dark palette"},
+                {"einheit-ansi",
+                 "the console's, in the terminal's 16 colours"},
+                {"einheit-light", "the web console's light palette"},
                 {"forest", "earthy greens + moss"},
                 {"high-contrast", "near-mono, max legibility"},
                 {"ocean", "cool blues + teal"},

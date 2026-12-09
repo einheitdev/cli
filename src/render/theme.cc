@@ -227,9 +227,84 @@ auto HighContrastTheme() -> Theme {
   return t;
 }
 
+auto EinheitDarkTheme() -> Theme {
+  // The console's dark palette, :root in assets/console/console.css
+  // of einheit-ui. Each role takes the token the console gives the
+  // same job: --c-green healthy, --c-amber unconfirmed, --c-red-text
+  // a drop or failure, --c-blue a label, --c-muted secondary text,
+  // --c-dim rules, --c-violet and --c-cyan the prompt's user and host.
+  // Emphasis and the accent (logo, prompt glyph) are the terminal's
+  // own foreground, which in the console's terminal is --c-text:
+  // einheit is ink on paper, and red is the product's colour.
+  Theme t;
+  t.good = Rgb(0x7FD6A8);
+  t.warn = Rgb(0xE6C07B);
+  t.bad = Rgb(0xFF7A70);
+  t.dim = Rgb(0x9A9DA3);
+  t.emphasis = ftxui::Color::Default;
+  t.info = Rgb(0x7DB4FF);
+  t.border = Rgb(0x6C7077);
+  t.accent = ftxui::Color::Default;
+  t.prompt_user = Rgb(0xB9A7F0);
+  t.prompt_at = Rgb(0x9A9DA3);
+  t.prompt_host = Rgb(0x7FD3E0);
+  return t;
+}
+
+auto EinheitLightTheme() -> Theme {
+  // The same tokens from [data-theme="light"] in console.css.
+  Theme t;
+  t.good = Rgb(0x1A7F52);
+  t.warn = Rgb(0x8A5A00);
+  t.bad = Rgb(0xC9302A);
+  t.dim = Rgb(0x5A5A57);
+  t.emphasis = ftxui::Color::Default;
+  t.info = Rgb(0x2563C9);
+  t.border = Rgb(0x7D7D78);
+  t.accent = ftxui::Color::Default;
+  t.prompt_user = Rgb(0x6B4FC8);
+  t.prompt_at = Rgb(0x5A5A57);
+  t.prompt_host = Rgb(0x0F7A8A);
+  return t;
+}
+
+auto EinheitAnsiTheme() -> Theme {
+  // Plain indices, never an RGB value: the terminal's palette decides
+  // what each looks like. The web console's terminal sets 1 to 6 to
+  // --c-red, green, amber, blue, violet and cyan, and 8 to --c-muted.
+  Theme t;
+  t.good = ftxui::Color::Green;
+  t.warn = ftxui::Color::Yellow;
+  t.bad = ftxui::Color::Red;
+  t.dim = ftxui::Color::GrayDark;
+  t.emphasis = ftxui::Color::Default;
+  t.info = ftxui::Color::Blue;
+  t.border = ftxui::Color::GrayDark;
+  t.accent = ftxui::Color::Default;
+  t.prompt_user = ftxui::Color::Magenta;
+  t.prompt_at = ftxui::Color::GrayDark;
+  t.prompt_host = ftxui::Color::Cyan;
+  return t;
+}
+
+auto PickEinheitTheme(const TerminalCaps &caps, bool prefer_light,
+                      bool palette_terminal) -> Theme {
+  const bool rgb = !caps.force_plain &&
+                   (caps.colors == ColorDepth::TrueColor ||
+                    caps.colors == ColorDepth::Ansi256);
+  if (palette_terminal) return EinheitAnsiTheme();
+  // A terminal of sixteen colours whose palette is its own: colour 8
+  // may be its background, so the grey roles are its foreground.
+  if (!rgb) return ForDepth(EinheitAnsiTheme(), caps.colors);
+  return prefer_light ? EinheitLightTheme() : EinheitDarkTheme();
+}
+
 auto NamedTheme(const std::string &name)
     -> std::optional<Theme> {
   const std::string n = Lower(name);
+  if (n == "einheit" || n == "einheit-dark") return EinheitDarkTheme();
+  if (n == "einheit-light") return EinheitLightTheme();
+  if (n == "einheit-ansi") return EinheitAnsiTheme();
   if (n == "psycho" || n == "psychotropic" || n == "default") {
     return DefaultDarkTrueColor();
   }
@@ -247,6 +322,7 @@ auto NamedTheme(const std::string &name)
 
 auto NamedThemeList() -> std::vector<std::string> {
   return {
+      "einheit",      "einheit-ansi",  "einheit-light",
       "forest",       "high-contrast", "ocean",
       "psychotropic", "solarized-dark",
   };

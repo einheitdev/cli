@@ -2,6 +2,7 @@
 /// @brief Theme palette + YAML loading tests.
 // Copyright (c) 2026 Einheit Networks
 
+#include <algorithm>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -141,6 +142,99 @@ TEST(Theme, AtSixteenColoursTheGreyRolesAreTheTerminalsForeground) {
   const auto same = ForDepth(OceanTheme(), ColorDepth::Ansi256);
   EXPECT_EQ(same.dim, OceanTheme().dim);
   EXPECT_EQ(same.emphasis, OceanTheme().emphasis);
+}
+
+TEST(Theme, EinheitTakesTheConsolesTokens) {
+  // :root and [data-theme="light"] in einheit-ui's console.css.
+  const auto dark = EinheitDarkTheme();
+  EXPECT_EQ(dark.good, ftxui::Color::RGB(0x7F, 0xD6, 0xA8));
+  EXPECT_EQ(dark.warn, ftxui::Color::RGB(0xE6, 0xC0, 0x7B));
+  EXPECT_EQ(dark.bad, ftxui::Color::RGB(0xFF, 0x7A, 0x70));
+  EXPECT_EQ(dark.info, ftxui::Color::RGB(0x7D, 0xB4, 0xFF));
+  EXPECT_EQ(dark.dim, ftxui::Color::RGB(0x9A, 0x9D, 0xA3));
+  const auto light = EinheitLightTheme();
+  EXPECT_EQ(light.good, ftxui::Color::RGB(0x1A, 0x7F, 0x52));
+  EXPECT_EQ(light.warn, ftxui::Color::RGB(0x8A, 0x5A, 0x00));
+  EXPECT_EQ(light.bad, ftxui::Color::RGB(0xC9, 0x30, 0x2A));
+  EXPECT_EQ(light.info, ftxui::Color::RGB(0x25, 0x63, 0xC9));
+  EXPECT_EQ(light.dim, ftxui::Color::RGB(0x5A, 0x5A, 0x57));
+  // Ink on paper: no hue for the logo, the prompt glyph or emphasis.
+  for (const auto &t : {dark, light, EinheitAnsiTheme()}) {
+    EXPECT_EQ(t.accent, ftxui::Color::Default);
+    EXPECT_EQ(t.emphasis, ftxui::Color::Default);
+  }
+}
+
+TEST(Theme, EinheitAnsiIsPlainIndicesTheTerminalPaints) {
+  const auto t = EinheitAnsiTheme();
+  EXPECT_EQ(FgAnsi(t.good), "\x1b[32m");
+  EXPECT_EQ(FgAnsi(t.warn), "\x1b[33m");
+  EXPECT_EQ(FgAnsi(t.bad), "\x1b[31m");
+  EXPECT_EQ(FgAnsi(t.info), "\x1b[34m");
+  EXPECT_EQ(FgAnsi(t.prompt_user), "\x1b[35m");
+  EXPECT_EQ(FgAnsi(t.prompt_host), "\x1b[36m");
+  EXPECT_EQ(FgAnsi(t.dim), "\x1b[90m");
+  // The terminal's own foreground.
+  EXPECT_EQ(FgAnsi(t.accent), "\x1b[39m");
+  // At 256 colours ForDepth leaves it alone: colour 8 is the muted
+  // grey of the terminal that chose this theme.
+  EXPECT_EQ(ForDepth(t, ColorDepth::Ansi256).dim, ftxui::Color::GrayDark);
+}
+
+TEST(Theme, PickEinheitThemeSuitsTheTerminal) {
+  TerminalCaps rgb;
+  rgb.colors = ColorDepth::TrueColor;
+  TerminalCaps cube;
+  cube.colors = ColorDepth::Ansi256;
+  TerminalCaps sixteen;
+  sixteen.colors = ColorDepth::Ansi16;
+
+  EXPECT_EQ(PickEinheitTheme(rgb, false).good, EinheitDarkTheme().good);
+  EXPECT_EQ(PickEinheitTheme(cube, false).good, EinheitDarkTheme().good);
+  EXPECT_EQ(PickEinheitTheme(rgb, true).good, EinheitLightTheme().good);
+  // The console's own terminal: indices, whatever the depth or
+  // background.
+  for (const auto &caps : {rgb, cube, sixteen}) {
+    for (const bool light : {false, true}) {
+      const auto t = PickEinheitTheme(caps, light, true);
+      EXPECT_EQ(t.good, ftxui::Color::Green);
+      EXPECT_EQ(t.dim, ftxui::Color::GrayDark);
+    }
+  }
+  // Sixteen colours of the terminal's own: indices, and no palette
+  // grey for text.
+  const auto own = PickEinheitTheme(sixteen, false);
+  EXPECT_EQ(own.good, ftxui::Color::Green);
+  EXPECT_EQ(own.dim, ftxui::Color::Default);
+  EXPECT_EQ(own.border, ftxui::Color::Default);
+  EXPECT_EQ(own.prompt_at, ftxui::Color::Default);
+}
+
+TEST(Theme, EinheitIsNamedAndListed) {
+  for (const char *name : {"einheit", "EINHEIT", "einheit-dark"}) {
+    const auto t = NamedTheme(name);
+    ASSERT_TRUE(t.has_value()) << name;
+    EXPECT_EQ(t->good, EinheitDarkTheme().good);
+  }
+  ASSERT_TRUE(NamedTheme("einheit-light").has_value());
+  EXPECT_EQ(NamedTheme("einheit-light")->good, EinheitLightTheme().good);
+  ASSERT_TRUE(NamedTheme("einheit-ansi").has_value());
+  EXPECT_EQ(NamedTheme("einheit-ansi")->good, ftxui::Color::Green);
+  // The others stay.
+  ASSERT_TRUE(NamedTheme("psychotropic").has_value());
+  EXPECT_EQ(NamedTheme("psychotropic")->good,
+            DefaultDarkTrueColor().good);
+
+  const auto list = NamedThemeList();
+  EXPECT_TRUE(std::is_sorted(list.begin(), list.end()));
+  for (const auto &name : list) {
+    EXPECT_TRUE(NamedTheme(name).has_value()) << name;
+  }
+  for (const char *name : {"einheit", "einheit-light", "einheit-ansi",
+                           "psychotropic"}) {
+    EXPECT_NE(std::find(list.begin(), list.end(), name), list.end())
+        << name;
+  }
 }
 
 TEST(Theme, MissingFileReportsNotFound) {
