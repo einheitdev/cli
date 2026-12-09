@@ -53,6 +53,8 @@ GoogleTest.
   - `confd/commit_reply.h` — the ONE place that knows how a commit id travels on the wire, writer and reader together
   - `confd/configure_reply.h` — the same for a `configure` reply: the session id is the FIRST LINE, and a takeover's displaced holder / stash name travel on the lines after it
   - `confd/edit_lock.h` — the durable configure-mode lock. Liveness is asked of the CLIENT (pid + start ticks + host), three-valued, because a daemon-hosted confd's own pid is alive by definition. Design note: `docs/EDIT_LOCK.md`
+  - `pipes.h` — output filters after any command (`show x | grep up | less`): splitting a line at its unquoted `|`, checking each filter, applying it to the captured text. Pure; the shell's `PipeCapture` (src/shell.cc) does the capturing. `render/line_marks.h` is how a filter knows a table's header and an error from data: the renderer marks those lines while a pipe captures, and only then
+  - `pager_view.h` — the built-in pager (`| less`, and long output in a locked session or after `pager builtin`): pure model + a thin FTXUI drawing, like `history_explorer.h`. `CommandSpec::interactive` marks a command whose output cannot be piped
   - `editor.h` — which editor an operator gets. Per-user preference at `~/.einheit/editor.yaml`, beside `theme.yaml`/`aliases.yaml`; every list it produces is probed, never shipped
   - `error.h` — `Error<E>` template paired with `std::expected`
 - `src/` — implementations mirror headers
@@ -90,6 +92,7 @@ GoogleTest.
   files.
 - **Terminal behaviour needs a terminal.** `tests/pty/ptycli.py` runs a real binary on a pseudo-terminal; `tests/pty/suite_history.py` covers Ctrl-R, the prefix-filtered arrows, the completion menu and the full-screen explorer, and runs under `ctest` as `PtyHistory`. Products point the same driver at their own binary (see `f/tests/pty/suite_shell.py`). Anything a unit test can reach it should reach; everything else went untested until this existed.
 - `tests/pty/suite_edit_lock.py` (ctest `PtyEditLock`) covers the edit lock's central claim, which is about what happens when a session's PROCESS goes away — a real shell is killed with SIGKILL and the next `configure` has to get the box back without anyone losing work. `f/tests/pty/suite_editor.py` (ctest `PtyEditor`) is the product half: an editor that takes the terminal, a first-use prompt, validate-on-save, and a lock inspected from a second process while the first is blocked inside the editor.
+- `tests/pty/suite_pipes.py` (ctest `PtyPipes`) covers the pipes and the built-in pager at a terminal: completion after a `|`, the pager taking the screen and giving it back, `/` search, Ctrl-C inside it, and a locked shell's auto-paging.
 - `tests/pty/vacuity_history.py` is the mutation sweep for that surface: it plants each defect the design argues against, rebuilds, and requires the named test to go RED. Three-valued (discriminating / vacuous / unrunnable).
 
 ## Build anti-patterns

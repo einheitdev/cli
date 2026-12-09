@@ -39,6 +39,8 @@ set(_cli_core_sources
   src/line_reader.cc
   src/locked_sandbox.cc
   src/locked_policy.cc
+  src/pipes.cc
+  src/pager_view.cc
   src/signals.cc
   src/supervisor.cc
 )

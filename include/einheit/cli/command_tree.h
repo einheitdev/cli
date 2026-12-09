@@ -119,6 +119,12 @@ struct CommandSpec {
   std::string usage;
   /// Whole command lines that work, shown by `help <command>`.
   std::vector<std::string> examples;
+  /// True iff the command takes the terminal over (a full-screen
+  /// browser, an editor, a shell, a live watch) rather than printing
+  /// an answer. Its output cannot go through a pipe (pipes.h), and the
+  /// shell says so instead of drawing a screen into a buffer nobody
+  /// sees while the keyboard goes to it.
+  bool interactive = false;
 };
 
 /// Registry of all commands known to this CLI invocation. Populated

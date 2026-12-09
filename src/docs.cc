@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "einheit/cli/pipes.h"
 #include "einheit/cli/render/table.h"
 
 namespace einheit::cli::docs {
@@ -132,6 +133,28 @@ auto GenerateReference(const ProductMetadata &meta,
   EmitCommandTable(md, shows);
   md += "## Operational commands\n\n";
   EmitCommandTable(md, operational);
+
+  md += "## Output pipes\n\n";
+  md += "Any command's output can be filtered or paged: "
+        "`<command> | <filter> [| <filter>...]`. The filters run inside "
+        "the CLI on the text the command printed; none of them is a "
+        "program and none writes a file, so a `--locked` session has "
+        "them too. A table keeps its header and an error is never "
+        "filtered away. With `--format json` or `yaml` the filters see "
+        "that text line by line. `help pipes` says the same at the "
+        "prompt, with the pager's keys.\n\n";
+  md += "| Filter | Flags | Description |\n";
+  md += "|---|---|---|\n";
+  for (const auto &f : pipes::Catalogue()) {
+    std::string flags;
+    for (const auto &fl : f.flags) {
+      if (!flags.empty()) flags += "<br>";
+      flags += std::format("`{}` {}", fl.flag, Escape(fl.help));
+    }
+    md += std::format("| `{}` | {} | {} |\n", Escape(f.usage),
+                      flags.empty() ? "—" : flags, Escape(f.help));
+  }
+  md += "\n";
   return md;
 }
 

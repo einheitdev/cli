@@ -23,6 +23,12 @@ auto LockedRefusal(std::string_view path,
     return std::format("`{}` is disabled by --locked: macros are files",
                        std::string(path));
   }
+  if (path == "pager" && !args.empty() && args[0] == "external") {
+    return std::string(
+        "$PAGER is a program, and a locked shell runs none: long "
+        "output goes to the built-in pager (`pager builtin`), or "
+        "`pager off` prints it");
+  }
   if (path.starts_with("daemon ")) {
     return std::format("`{}` is disabled by --locked", std::string(path));
   }

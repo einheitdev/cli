@@ -78,5 +78,17 @@ TEST(Docs, DeterministicOutput) {
   EXPECT_EQ(Generate(), Generate());
 }
 
+TEST(Docs, ListsTheOutputPipes) {
+  const auto md = Generate();
+  const auto pipes = md.find("## Output pipes");
+  ASSERT_NE(pipes, std::string::npos);
+  for (const char *f : {"`grep [-i] [-v] [-E] [-c] <pattern>`",
+                        "`head [<lines>]`", "`tail [<lines>]`", "`count`",
+                        "`less [-S]`", "`more [-S]`"}) {
+    EXPECT_NE(md.find(f, pipes), std::string::npos) << f;
+  }
+  EXPECT_NE(md.find("--format json", pipes), std::string::npos);
+}
+
 }  // namespace
 }  // namespace einheit::cli::docs

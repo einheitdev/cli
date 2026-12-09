@@ -69,6 +69,8 @@ einheit_add_test(test_config_tree)
 einheit_add_test(test_exerciser)
 einheit_add_test(test_lifecycle_fuzz)
 einheit_add_test(test_docs)
+einheit_add_test(test_pipes)
+einheit_add_test(test_pager_view)
 
 # --locked mode coverage — links the example adapter so the
 # dispatch tests can register globals against a real adapter tree.
@@ -143,11 +145,19 @@ if(Python3_FOUND AND TARGET einheit)
             ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_edit_lock.py
             $<TARGET_FILE:einheit>)
   set_tests_properties(PtyEditLock PROPERTIES TIMEOUT 300)
+  # Output pipes and the built-in pager: a key press after a `|`, a
+  # pager that takes the screen and gives it back, Ctrl-C inside it.
+  add_test(NAME PtyPipes
+    COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_pipes.py
+            $<TARGET_FILE:einheit>)
+  set_tests_properties(PtyPipes PROPERTIES TIMEOUT 300)
   # RUN_SERIAL, and not as a convenience. Both suites drive real
   # terminals and decide when a command has finished by watching for
   # the prompt within a timeout; under a loaded `ctest -j` they read
   # too early and report failures that are the scheduler's, not the
   # product's. A suite that fails when the machine is busy is a suite
   # people learn to ignore.
-  set_tests_properties(PtyHistory PtyEditLock PROPERTIES RUN_SERIAL TRUE)
+  set_tests_properties(PtyHistory PtyEditLock PtyPipes
+                       PROPERTIES RUN_SERIAL TRUE)
 endif()

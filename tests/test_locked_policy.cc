@@ -33,5 +33,15 @@ TEST(LockedPolicy, LeavesEverythingElseToTheCommandsOwnRole) {
   }
 }
 
+// `$PAGER` is a program; the built-in pager and the pipes are not.
+TEST(LockedPolicy, RefusesTheExternalPagerOnly) {
+  const auto why = LockedRefusal("pager", {"external"});
+  ASSERT_TRUE(why.has_value());
+  EXPECT_NE(why->find("built-in pager"), std::string::npos) << *why;
+  EXPECT_FALSE(LockedRefusal("pager", {}).has_value());
+  EXPECT_FALSE(LockedRefusal("pager", {"builtin"}).has_value());
+  EXPECT_FALSE(LockedRefusal("pager", {"off"}).has_value());
+}
+
 }  // namespace
 }  // namespace einheit::cli

@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "einheit/cli/fuzzy.h"
+#include "einheit/cli/pipes.h"
 #include "einheit/cli/render/table.h"
 
 namespace einheit::cli::help {
@@ -235,6 +236,7 @@ auto FindingMore(const CommandTree &tree) -> std::vector<Row> {
            : std::format("Commands that start with it: `help {}`", verb)},
       {"", "help <command>", "Its arguments, its role and an example"},
       {"", "help all", "Every command, in one index"},
+      {"", "<command> | grep", "Filter or page any output: `help pipes`"},
       {"", "? or Tab", "What can come next here; complete the word"},
   };
 }
@@ -491,6 +493,82 @@ auto CommandPage(const CommandSpec &spec, const Layout &layout)
   return out;
 }
 
+auto PipesPage(const Layout &layout) -> std::vector<Line> {
+  std::vector<Line> out;
+  // Two columns: what to type, and what it does, wrapped under itself.
+  const auto pairs = [&](const std::vector<std::pair<std::string,
+                                                     std::string>> &rows) {
+    std::size_t w = 0;
+    for (const auto &[k, _] : rows) w = std::max(w, Cols(k));
+    w = std::min<std::size_t>(w, 36) + 2;
+    const std::size_t indent = 2 + w;
+    const std::size_t tw =
+        layout.width > indent + 10 ? layout.width - indent : 10;
+    for (const auto &[k, v] : rows) {
+      const auto lines = render::WrapText(v, tw);
+      const bool own_line = Cols(k) + 2 > w;
+      if (own_line) out.push_back({{"  " + k, Style::Command}});
+      for (std::size_t n = 0; n < lines.size(); ++n) {
+        out.push_back({{"  ", Style::Plain},
+                       {Pad(n == 0 && !own_line ? k : "", w),
+                        Style::Command},
+                       {lines[n], Style::Plain}});
+      }
+    }
+  };
+  out.push_back({{"<command> | <filter> [| <filter>...]", Style::Command}});
+  out.push_back({});
+  Wrapped("Any command's output can be filtered or paged. The filters "
+          "run inside the CLI on the text the command printed: none of "
+          "them is a program, and none writes a file.",
+          2, layout, &out);
+  out.push_back({});
+  out.push_back({{"Filters", Style::Title}});
+  std::vector<std::pair<std::string, std::string>> filters;
+  for (const auto &f : pipes::Catalogue()) {
+    filters.emplace_back(f.usage, f.help);
+  }
+  pairs(filters);
+  out.push_back({});
+  out.push_back({{"How they read", Style::Title}});
+  Wrapped("A table keeps its header, and an error is never filtered "
+          "away. Patterns are POSIX regular "
+          "expressions: basic for grep, extended for grep -E, match and "
+          "except. Quote a pattern with spaces or a | in it: "
+          "grep \"a | b\".",
+          2, layout, &out);
+  Wrapped("With --format json or yaml the filters see that text, line by "
+          "line: grep finds the lines a value is on, not whole records. "
+          "YAML puts one field on a line.",
+          2, layout, &out);
+  out.push_back({});
+  out.push_back({{"In the pager", Style::Title}});
+  pairs({
+      {"j k, arrows", "A line down or up"},
+      {"space b, PgDn PgUp", "A page down or up; d u half a page"},
+      {"g G", "The top and the end"},
+      {"/ ?", "Search forward or back; n N the next or previous match"},
+      {"-S", "Cut long lines instead of wrapping; left and right scroll"},
+      {"q, Ctrl-C", "Leave"},
+  });
+  out.push_back({});
+  out.push_back({{"Long output", Style::Title}});
+  pairs({
+      {"pager", "Say how output longer than the screen is shown"},
+      {"pager builtin", "In the CLI's own pager, as a locked shell is"},
+      {"pager external", "Through $PAGER, as before; not when locked"},
+      {"pager off", "Printed, however long"},
+  });
+  out.push_back({});
+  out.push_back({{"Examples", Style::Title}});
+  for (const auto *ex : {"show interfaces | grep up",
+                         "show config | grep -i rule | less",
+                         "show commits | head 5", "show leases | count"}) {
+    out.push_back({{"  " + std::string(ex), Style::Command}});
+  }
+  return out;
+}
+
 auto Resolve(const CommandTree &tree, const std::vector<Group> &groups,
              const std::vector<std::string> &words, const Layout &layout)
     -> Answer {
@@ -501,6 +579,12 @@ auto Resolve(const CommandTree &tree, const std::vector<Group> &groups,
     return a;
   }
   auto matches = Matching(tree, words);
+  if (matches.empty() && words.size() == 1 &&
+      (words[0] == "pipes" || words[0] == "|")) {
+    a.kind = Kind::Command;
+    a.lines = PipesPage(layout);
+    return a;
+  }
   if (matches.empty() && words.size() == 1 && words[0] == "all") {
     a.kind = Kind::Index;
     return a;

@@ -14,6 +14,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -41,10 +42,13 @@
 #include "einheit/cli/history_explorer.h"
 #include "einheit/cli/line_reader.h"
 #include "einheit/cli/locked_policy.h"
+#include "einheit/cli/pager_view.h"
+#include "einheit/cli/pipes.h"
 #include "einheit/cli/redact.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/banner.h"
 #include "einheit/cli/render/confirm.h"
+#include "einheit/cli/render/line_marks.h"
 #include "einheit/cli/render/pager.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/schema.h"
@@ -778,6 +782,135 @@ auto SessionRenderer(const Shell &s, std::ostream &out)
       SessionTheme(s));
 }
 
+// -- output -----------------------------------------------------------
+
+/// How output longer than the screen is shown in this session.
+auto EffectivePager(const Shell &s) -> pager::PagerMode {
+  auto mode = s.pager;
+  if (!mode) {
+    if (const char *env = std::getenv("EINHEIT_PAGER"); env != nullptr) {
+      mode = pager::ParsePagerMode(env);
+    }
+  }
+  if (!mode) {
+    mode = s.locked ? pager::PagerMode::Builtin : pager::PagerMode::External;
+  }
+  // $PAGER is a program, and a locked shell runs none.
+  if (s.locked && *mode == pager::PagerMode::External) {
+    return pager::PagerMode::Builtin;
+  }
+  return *mode;
+}
+
+/// Whether the built-in pager can draw: a terminal both ways, and one
+/// that can move its cursor.
+auto PagerCanDraw(const Shell &s) -> bool {
+  return pager::CanPage(s.caps, std::getenv("TERM"),
+                        ::isatty(STDIN_FILENO) != 0);
+}
+
+/// Show a command's finished output: in the pager a pipe asked for,
+/// else the way `mode` says long output is shown.
+auto ShowOutput(const Shell &s, const std::string &text,
+                pager::PagerMode mode, const pipes::Filter *asked)
+    -> void {
+  if (asked != nullptr) {
+    // `more` with less than a screen prints it, as more does; `less`
+    // opens whatever it is given, as less does.
+    const bool more_fits = asked->kind == pipes::FilterKind::More &&
+                           !render::ShouldPage(text, s.caps);
+    if (PagerCanDraw(s) && !more_fits) {
+      std::cout << std::flush;
+      pager::RunPager(text, s.caps, SessionTheme(s), asked->chop,
+                      asked->kind == pipes::FilterKind::More);
+    } else {
+      std::cout << text << std::flush;
+    }
+    return;
+  }
+  switch (mode) {
+    case pager::PagerMode::External:
+      render::Flush(text, s.caps, /*allow_pager=*/!s.locked);
+      return;
+    case pager::PagerMode::Builtin:
+      if (render::ShouldPage(text, s.caps) && PagerCanDraw(s)) {
+        std::cout << std::flush;
+        pager::RunPager(text, s.caps, SessionTheme(s), /*chop=*/false,
+                        /*quit_at_end=*/false);
+        return;
+      }
+      std::cout << text;
+      return;
+    case pager::PagerMode::Off:
+    default:
+      std::cout << text;
+      return;
+  }
+}
+
+/// How grep marks what it matched: reversed, in the theme's `warn`.
+auto MatchHighlight(const Shell &s) -> pipes::Highlight {
+  if (s.caps.force_plain || s.caps.colors == render::ColorDepth::None) {
+    return {};
+  }
+  return {render::FgAnsi(SessionTheme(s).warn) + "\x1b[7m", "\x1b[0m"};
+}
+
+/// Everything a command prints while this is alive goes to a buffer,
+/// with its structural lines marked (render/line_marks.h). When it
+/// goes, the buffer is put through the filters and shown.
+///
+/// Scoped rather than called, because the shell's loop leaves a
+/// command by `continue` from a dozen places, and every one of them
+/// has to show what the pipe caught, an error included.
+class PipeCapture {
+ public:
+  PipeCapture(const Shell &s, std::vector<pipes::Filter> filters,
+              pager::PagerMode auto_pager)
+      : s_(s),
+        filters_(std::move(filters)),
+        auto_pager_(auto_pager),
+        previous_(std::cout.rdbuf(buf_.rdbuf())),
+        marks_(render::SetLineMarks(true)) {}
+  ~PipeCapture() {
+    std::cout.flush();
+    std::cout.rdbuf(previous_);
+    render::SetLineMarks(marks_);
+    try {
+      auto lines = pipes::SplitOutput(buf_.str());
+      const auto highlight = MatchHighlight(s_);
+      for (const auto &f : filters_) {
+        lines = pipes::Apply(f, std::move(lines), highlight);
+      }
+      ShowOutput(s_, pipes::JoinOutput(lines), auto_pager_,
+                 pipes::PagerStage(filters_));
+    } catch (const std::exception &e) {
+      std::cerr << std::format("pipe: {}\n", e.what());
+    } catch (...) {
+      std::cerr << "pipe: the output was lost\n";
+    }
+  }
+  PipeCapture(const PipeCapture &) = delete;
+  auto operator=(const PipeCapture &) -> PipeCapture & = delete;
+
+ private:
+  const Shell &s_;
+  std::vector<pipes::Filter> filters_;
+  pager::PagerMode auto_pager_;
+  std::ostringstream buf_;
+  std::streambuf *previous_;
+  bool marks_;
+};
+
+/// Why a command's output cannot be piped, or nullopt.
+auto PipeRefusal(const CommandSpec &spec) -> std::optional<std::string> {
+  if (!spec.interactive) return std::nullopt;
+  return std::format(
+      "`{}` takes the whole terminal, so there is no output to "
+      "filter; run it without the |",
+      spec.path);
+}
+
 // -- help -------------------------------------------------------------
 
 /// What help text is laid out for in this session.
@@ -1190,6 +1323,17 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
   reader->SetCompletion(
       [&](const std::vector<std::string> &preceding,
           const std::string &partial) -> std::vector<std::string> {
+        // After a |, the words are a filter's (pipes.h).
+        if (const auto at = pipes::StageStart(preceding); at) {
+          std::vector<std::string> out;
+          for (auto &[name, _] : pipes::Completions(
+                   {preceding.begin() + static_cast<long>(*at),
+                    preceding.end()},
+                   partial)) {
+            out.push_back(std::move(name));
+          }
+          return out;
+        }
         return SuggestCompletions(s.tree, s.adapter->GetSchema(),
                                   preceding, partial);
       });
@@ -1197,6 +1341,16 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
       [&](const std::vector<std::string> &preceding,
           const std::string &partial)
           -> std::vector<HelpCandidate> {
+        if (const auto at = pipes::StageStart(preceding); at) {
+          std::vector<HelpCandidate> out;
+          for (auto &[name, help] : pipes::Completions(
+                   {preceding.begin() + static_cast<long>(*at),
+                    preceding.end()},
+                   partial)) {
+            out.push_back(HelpCandidate{std::move(name), std::move(help)});
+          }
+          return out;
+        }
         auto names = SuggestCompletions(
             s.tree, s.adapter->GetSchema(), preceding, partial);
         std::vector<HelpCandidate> out;
@@ -1317,7 +1471,16 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     // (the s5 `set i<tab>` diagnosis).
     signals::SetLastCommand(line);
 
-    auto tokens = Tokenize(line);
+    // Output pipes (pipes.h). Split here, before anything reads the
+    // command's words: the command is what comes before the first |.
+    // A line that is wrong as a pipeline is still recorded below, so
+    // the operator can fetch it back and fix it.
+    const auto pipeline =
+        pipes::AsksAboutPipes(line)
+            ? std::expected<pipes::Pipeline, Error<pipes::PipeError>>(
+                  pipes::Pipeline{.command = "help pipes"})
+            : pipes::Split(line);
+    auto tokens = Tokenize(pipeline ? pipeline->command : line);
 
     // REDACTION HAPPENS HERE, before anything records the line —
     // the line editor's own in-memory history included. Everything
@@ -1331,7 +1494,10 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     // When nothing was replaced, keep the operator's own spacing:
     // the token join is only needed where a token changed.
     const std::string recorded =
-        redaction.redacted ? redaction.line : line;
+        !redaction.redacted ? line
+        : pipeline && !pipeline->tail.empty()
+            ? redaction.line + " " + pipeline->tail
+            : redaction.line;
 
     reader->AddHistory(recorded);
     if (record) {
@@ -1380,6 +1546,20 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     }
     const auto cmd_start = std::chrono::steady_clock::now();
 
+    if (!pipeline) {
+      s.stats.errors += 1;
+      render::RenderError("pipe", pipeline.error().message,
+                          "`help pipes` lists the filters", renderer);
+      continue;
+    }
+    auto filters = pipes::CompileAll(pipeline->stages);
+    if (!filters) {
+      s.stats.errors += 1;
+      render::RenderError("pipe", filters.error().message,
+                          "`help pipes` lists the filters", renderer);
+      continue;
+    }
+
     auto parsed = Parse(s.tree, tokens, s.caller.role);
     if (!parsed) {
       s.stats.errors += 1;
@@ -1399,6 +1579,13 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
     if (s.locked) {
       if (auto why = LockedRefusal(parsed->spec->path, parsed->args)) {
         render::RenderError(parsed->spec->path, *why, "", renderer);
+        continue;
+      }
+    }
+    if (!filters->empty()) {
+      if (auto why = PipeRefusal(*parsed->spec)) {
+        s.stats.errors += 1;
+        render::RenderError("pipe", *why, "", renderer);
         continue;
       }
     }
@@ -1437,6 +1624,13 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
         result = Dispatch(s, *parsed);
       }
     }
+    // From here on, what the command prints is the pipe's to show.
+    std::optional<PipeCapture> capture;
+    if (!filters->empty()) {
+      capture.emplace(s, std::move(*filters), EffectivePager(s));
+    }
+    const auto auto_pager =
+        capture ? pager::PagerMode::Off : EffectivePager(s);
     if (result) {
       // The commit join. The id comes out of the daemon's own reply
       // to this very command and from nowhere else — not from a
@@ -1509,7 +1703,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
           render::RenderError("help", refusal->message, refusal->hint,
                               renderer);
         } else {
-          render::Flush(buf.str(), s.caps, /*allow_pager=*/!s.locked);
+          ShowOutput(s, buf.str(), auto_pager, nullptr);
         }
       } else if (parsed->spec->path == "show schema") {
         const std::string prefix =
@@ -1688,6 +1882,24 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
         row("aliases loaded", !aliases.table.empty(),
             std::format("{} entries", aliases.table.size()));
         render::RenderFormatted(t, renderer);
+      } else if (parsed->spec->path == "pager") {
+        if (parsed->args.empty()) {
+          std::cout << std::format(
+              "  long output: {}{}\n",
+              pager::PagerModeName(EffectivePager(s)),
+              PagerCanDraw(s) ? "" : " (this terminal cannot page; it "
+                                     "is printed)");
+        } else if (const auto mode =
+                       pager::ParsePagerMode(parsed->args[0]);
+                   mode) {
+          s.pager = *mode;
+          std::cout << std::format("  long output → {}\n",
+                                   pager::PagerModeName(*mode));
+        } else {
+          render::RenderError(
+              "pager", std::format("unknown mode '{}'", parsed->args[0]),
+              "try: pager builtin | external | off", renderer);
+        }
       } else if (parsed->spec->path == "statusbar") {
         // `statusbar` (no args) = report current state
         // `statusbar on|off|toggle` = set + persist
@@ -2070,7 +2282,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
       } catch (const std::exception &e) {
         std::cerr << "render: " << e.what() << '\n';
       }
-      render::Flush(buf.str(), s.caps, /*allow_pager=*/!s.locked);
+      ShowOutput(s, buf.str(), auto_pager, nullptr);
     }
 
     if (time_it) {
@@ -2088,9 +2300,10 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
                            ? render::FgAnsi(theme.dim)
                            : std::string();
       constexpr const char *kReset = "\x1b[0m";
-      std::cout << std::format(
-          "{}  time: {}ms total, {}ms wire{}\n",
-          dim, total_ms, wire_ms, kReset);
+      // A note, so a filter passes it (render/line_marks.h).
+      std::cout << render::MarkNotice(std::format(
+          "{}  time: {}ms total, {}ms wire{}\n", dim, total_ms, wire_ms,
+          kReset));
     }
    } catch (const std::exception &e) {
      s.stats.errors += 1;
@@ -2168,10 +2381,36 @@ auto RunOneshot(Shell &s, const std::vector<std::string> &tokens)
         merged);
   }
 
-  auto parsed = Parse(s.tree, tokens, s.caller.role);
+  // `einheit-f show interfaces '|' grep up`: the host shell has taken
+  // the quotes off, so the pipe is a word of its own.
+  auto pipeline = pipes::SplitTokens(tokens);
+  if (!pipeline) {
+    return std::unexpected(
+        MakeError(ShellError::LoopFailed, pipeline.error().message));
+  }
+  auto filters = pipes::CompileAll(pipeline->stages);
+  if (!filters) {
+    return std::unexpected(
+        MakeError(ShellError::LoopFailed, filters.error().message));
+  }
+  const auto bar = std::find(tokens.begin(), tokens.end(), "|");
+  const std::vector<std::string> command(tokens.begin(), bar);
+
+  auto parsed = Parse(s.tree, command, s.caller.role);
   if (!parsed) {
     return std::unexpected(
         MakeError(ShellError::LoopFailed, parsed.error().message));
+  }
+  if (!filters->empty()) {
+    if (auto why = PipeRefusal(*parsed->spec)) {
+      return std::unexpected(MakeError(ShellError::LoopFailed, *why));
+    }
+  }
+  // A one-shot answer is printed, never auto-paged; `| less` still
+  // opens the pager when there is a terminal to draw it on.
+  std::optional<PipeCapture> capture;
+  if (!filters->empty()) {
+    capture.emplace(s, std::move(*filters), pager::PagerMode::Off);
   }
   if (parsed->spec->requires_session) {
     return std::unexpected(MakeError(

@@ -41,6 +41,12 @@ auto Variadic(CommandSpec s) -> CommandSpec {
   return s;
 }
 
+// A verb that takes the terminal over, so its output cannot be piped.
+auto Interactive(CommandSpec s) -> CommandSpec {
+  s.interactive = true;
+  return s;
+}
+
 auto WithArg(CommandSpec s, std::string name, std::string help,
              bool required = true) -> CommandSpec {
   ArgSpec a;
@@ -126,9 +132,10 @@ auto RegisterCoreGlobals(CommandTree &tree)
       // `history` so `?` and TAB show it to an operator who does not
       // already know it exists — the deployment rehearsal found that
       // a surface nobody can discover is a surface nobody uses.
-      Make("history explore", "",
-           "Browse history full-screen: filter to config commands, "
-           "jump to a commit's diff, roll back to before it"),
+      Interactive(Make("history explore", "",
+                       "Browse history full-screen: filter to config "
+                       "commands, jump to a commit's diff, roll back to "
+                       "before it")),
       WithArg(WithArg(Make("history replay", "",
                            "Re-send a run of recorded commands into "
                            "a fresh candidate (nothing is committed)",
@@ -140,10 +147,15 @@ auto RegisterCoreGlobals(CommandTree &tree)
            "List aliases; `alias <name> <expansion...>` to define, "
            "`alias delete <name>` to remove. Persists to "
            "~/.einheit/aliases.yaml."),
-      Make("watch", "", "Re-run a show command on event"),
+      Interactive(Make("watch", "", "Re-run a show command on event")),
       Make("logs", "", "Print daemon logs; use `logs --follow`"),
-      Make("shell", "", "Drop to a POSIX shell (audit-logged)",
-           RoleGate::AdminOnly),
+      Interactive(Make("shell", "", "Drop to a POSIX shell (audit-logged)",
+                       RoleGate::AdminOnly)),
+      WithArg(Make("pager", "",
+                   "Say or set how output longer than the screen is "
+                   "shown: `pager builtin`, `pager external` ($PAGER), "
+                   "`pager off`. `help pipes` for `| less`"),
+              "mode", "builtin, external or off", /*required=*/false),
       // Local-only counterparts to the daemon-owned
       // `daemon restart` / `daemon stop`. Start can't be
       // a wire verb (the daemon is stopped by definition

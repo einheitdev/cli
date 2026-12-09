@@ -20,6 +20,7 @@
 #include "einheit/cli/auth.h"
 #include "einheit/cli/command_tree.h"
 #include "einheit/cli/error.h"
+#include "einheit/cli/pager_view.h"
 #include "einheit/cli/protocol/envelope.h"
 #include "einheit/cli/render/terminal_caps.h"
 #include "einheit/cli/render/theme.h"
@@ -74,7 +75,8 @@ struct Shell {
   /// Drives the startup banner and any learning-specific prompts.
   bool learning_mode = false;
   /// True when started under `--locked`. Null-routes every host-OS
-  /// escape vector: `daemon start/status` shells, the auto-pager,
+  /// escape vector: `daemon start/status` shells, `$PAGER` (long
+  /// output goes to the built-in pager instead),
   /// shell-escape verb, --record/--replay/--theme file paths, alias
   /// `include:` directives, and the per-user history file.
   bool locked = false;
@@ -85,6 +87,12 @@ struct Shell {
   /// is appended here as it's entered. Replay by feeding the file
   /// back via stdin or `--replay`.
   std::string record_path;
+
+  /// How output longer than the screen is shown (`pager`). Unset:
+  /// $EINHEIT_PAGER when it names a mode, else the built-in pager in
+  /// a locked session and `$PAGER` in any other. A locked session
+  /// never uses `$PAGER`, whatever this says.
+  std::optional<pager::PagerMode> pager;
 
   /// Whether to print the status-chips line above every prompt.
   /// Off by default (some operators find the extra line busy);

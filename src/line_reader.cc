@@ -15,7 +15,6 @@
 #include <functional>
 #include <iostream>
 #include <optional>
-#include <sstream>
 #include <string>
 #include <utility>
 #include <vector>
@@ -28,11 +27,22 @@
 namespace einheit::cli {
 namespace {
 
+// Words, with a `|` always a word of its own: `show x|gr` is four
+// words, so what comes after a pipe completes as a filter.
 auto Tokenize(const std::string &line)
     -> std::vector<std::string> {
-  std::istringstream iss(line);
   std::vector<std::string> out;
-  for (std::string t; iss >> t;) out.push_back(std::move(t));
+  std::string word;
+  for (const char c : line) {
+    if (c == ' ' || c == '\t' || c == '|') {
+      if (!word.empty()) out.push_back(std::move(word));
+      word.clear();
+      if (c == '|') out.emplace_back("|");
+    } else {
+      word += c;
+    }
+  }
+  if (!word.empty()) out.push_back(std::move(word));
   return out;
 }
 
@@ -67,7 +77,8 @@ class ReplxxReader : public LineReader {
     // plain (NO_COLOR, dumb pipe, ColorDepth::None), replxx must
     // go plain too or "no colour" terminals get raw SGR garbage.
     rx_.set_no_color(no_color);
-    rx_.set_word_break_characters(" \t");
+    // `|` ends a word too, so `show x |gr<Tab>` completes the filter.
+    rx_.set_word_break_characters(" \t|");
     // Every callback handed to replxx is wrapped in NoThrow at the
     // registration site (gap #7). An exception must NEVER cross back
     // into replxx's C input loop — it would std::terminate the whole
@@ -471,13 +482,11 @@ class ReplxxReader : public LineReader {
     std::vector<std::string> preceding;
     std::string partial;
     {
-      std::istringstream iss(before);
-      std::string tok;
-      while (iss >> tok) preceding.push_back(tok);
+      preceding = Tokenize(before);
       if (!before.empty() &&
           !std::isspace(
               static_cast<unsigned char>(before.back())) &&
-          !preceding.empty()) {
+          before.back() != '|' && !preceding.empty()) {
         partial = preceding.back();
         preceding.pop_back();
       }

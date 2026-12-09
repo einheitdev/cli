@@ -4,7 +4,7 @@
 /// Locked mode is for a CLI whose user must not reach the host: a
 /// restricted login, or a product's web terminal (f's runs einheit-f
 /// --locked as root for a person the web console vouched for). The
-/// shell already keeps no history on disk, runs no pager, loads no
+/// shell already keeps no history on disk, runs no `$PAGER`, loads no
 /// legacy alias file and follows no `include:` there. These are the
 /// commands that still reach outside the CLI, and are refused:
 ///
@@ -16,6 +16,11 @@
 ///   macro's name goes into that path.
 /// - `daemon start`, `daemon status`: they run systemctl through a
 ///   shell.
+/// - `pager external`: `$PAGER` is a program.
+///
+/// Output pipes (`| grep`, `| less`; pipes.h) are not refused: every
+/// filter runs inside the CLI, none names a file, and the pager is
+/// the built-in one.
 ///
 /// `theme use` and `statusbar` are not refused: they change this
 /// session, and in locked mode they are not written to disk.

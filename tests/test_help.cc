@@ -211,6 +211,30 @@ TEST(HelpResolve, NoWordsIsTheOverviewAndAllIsTheIndex) {
             help::Kind::Index);
 }
 
+TEST(HelpResolve, PipesAndTheBarAreThePipesPage) {
+  for (const char *word : {"pipes", "|"}) {
+    const auto answer = help::Resolve(Product(), Groups(), {word}, {});
+    EXPECT_EQ(answer.kind, help::Kind::Command) << word;
+    const auto text = help::PlainText(answer.lines);
+    for (const char *needle :
+         {"<command> | <filter>", "grep [-i] [-v] [-E] [-c] <pattern>",
+          "head [<lines>]", "count", "less [-S]", "--format json",
+          "pager off", "n N"}) {
+      EXPECT_TRUE(Has(text, needle)) << word << ": " << needle << "\n"
+                                     << text;
+    }
+    for (const auto &line : Lines(text)) {
+      EXPECT_LE(line.size(), 80U) << line;
+    }
+  }
+}
+
+TEST(HelpOverview, PointsAtThePipes) {
+  const auto text =
+      help::PlainText(help::Overview(Product(), Groups(), help::Layout{}));
+  EXPECT_TRUE(Has(text, "help pipes")) << text;
+}
+
 TEST(HelpResolve, APrefixListsWhatStartsWithIt) {
   const auto answer = help::Resolve(Product(), Groups(), {"set"}, {});
   ASSERT_EQ(answer.kind, help::Kind::Listing);

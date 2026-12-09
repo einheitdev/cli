@@ -360,4 +360,125 @@ TEST(RunOneshot, WatchNamesTheCommandItCannotFind) {
       << r.error().message;
 }
 
+// -- output pipes -----------------------------------------------------
+//
+// The filters run in this process on what the command rendered, in a
+// one-shot (`einheit-f show x '|' grep y`) as at the prompt.
+
+auto Piped(Shell &s, std::vector<std::string> tokens)
+    -> std::pair<std::string, std::string> {
+  CoutCapture cap;
+  auto r = RunOneshot(s, tokens);
+  return {cap.str(), r ? std::string() : r.error().message};
+}
+
+TEST(RunOneshotPipes, GrepKeepsTheTableHeader) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  auto [hit, err] = Piped(s, {"show", "status", "|", "grep", "cli"});
+  EXPECT_TRUE(err.empty()) << err;
+  EXPECT_NE(hit.find("COMPONENT"), std::string::npos) << hit;
+  EXPECT_NE(hit.find("1.2.3"), std::string::npos) << hit;
+
+  auto [miss, err2] = Piped(s, {"show", "status", "|", "grep", "nope"});
+  EXPECT_TRUE(err2.empty()) << err2;
+  EXPECT_NE(miss.find("COMPONENT"), std::string::npos) << miss;
+  EXPECT_EQ(miss.find("1.2.3"), std::string::npos) << miss;
+  // The marks that told the filter which line was the header are
+  // never shown.
+  for (const auto &out : {hit, miss}) {
+    EXPECT_EQ(out.find('\x1e'), std::string::npos);
+    EXPECT_EQ(out.find('\x1f'), std::string::npos);
+  }
+}
+
+TEST(RunOneshotPipes, CountAndChains) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  auto [out, err] = Piped(s, {"show", "status", "|", "count"});
+  EXPECT_TRUE(err.empty()) << err;
+  EXPECT_EQ(out, "1 row\n");
+  auto [chain, err2] = Piped(
+      s, {"show", "status", "|", "grep", "-v", "x", "|", "grep", "-c",
+          "cli"});
+  EXPECT_TRUE(err2.empty()) << err2;
+  EXPECT_EQ(chain, "1\n");
+}
+
+TEST(RunOneshotPipes, WithoutATerminalLessPrints) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  auto [out, err] = Piped(s, {"show", "status", "|", "less"});
+  EXPECT_TRUE(err.empty()) << err;
+  EXPECT_NE(out.find("1.2.3"), std::string::npos) << out;
+}
+
+TEST(RunOneshotPipes, StructuredOutputIsFilteredLineByLine) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  s.format = render::OutputFormat::Yaml;
+  auto [yaml, err] = Piped(s, {"show", "status", "|", "grep", "VERSION"});
+  EXPECT_TRUE(err.empty()) << err;
+  EXPECT_NE(yaml.find("VERSION: "), std::string::npos) << yaml;
+  EXPECT_EQ(yaml.find("COMPONENT"), std::string::npos) << yaml;
+  s.format = render::OutputFormat::Json;
+  auto [json, err2] = Piped(s, {"show", "status", "|", "grep", "cli"});
+  EXPECT_TRUE(err2.empty()) << err2;
+  const auto j = nlohmann::json::parse(json, nullptr, false);
+  EXPECT_FALSE(j.is_discarded()) << json;
+}
+
+TEST(RunOneshotPipes, ErrorsAreClear) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  const auto error_of = [&](std::vector<std::string> t) {
+    return Piped(s, std::move(t)).second;
+  };
+  EXPECT_NE(error_of({"show", "status", "|", "frob"}).find("not a filter"),
+            std::string::npos);
+  EXPECT_NE(error_of({"show", "status", "|", "grep", "-E", "(x"})
+                .find("( without its )"),
+            std::string::npos);
+  EXPECT_NE(error_of({"show", "status", "|", "less", "|", "grep", "x"})
+                .find("goes last"),
+            std::string::npos);
+  EXPECT_NE(error_of({"show", "status", "|"}).find("nothing after"),
+            std::string::npos);
+  EXPECT_NE(error_of({"history", "explore", "|", "grep", "x"})
+                .find("takes the whole terminal"),
+            std::string::npos);
+  EXPECT_NE(error_of({"watch", "show", "status", "|", "head"})
+                .find("takes the whole terminal"),
+            std::string::npos);
+}
+
+TEST(RunOneshotPipes, ALockedSessionHasThePipesAndNoFiles) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  s.locked = true;
+  auto [out, err] = Piped(s, {"show", "status", "|", "grep", "cli"});
+  EXPECT_TRUE(err.empty()) << err;
+  EXPECT_NE(out.find("1.2.3"), std::string::npos) << out;
+  for (const char *name : {"save", "tee"}) {
+    auto [nothing, why] =
+        Piped(s, {"show", "status", "|", name, "/tmp/x"});
+    EXPECT_NE(why.find("never writes a file"), std::string::npos) << why;
+    EXPECT_TRUE(nothing.empty()) << nothing;
+  }
+  auto [none, why] = Piped(s, {"show", "status", "|", "sh", "-c", "id"});
+  EXPECT_NE(why.find("never as a program"), std::string::npos) << why;
+}
+
 }  // namespace einheit::cli::shell

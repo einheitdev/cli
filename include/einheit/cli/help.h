@@ -155,6 +155,12 @@ auto Listing(const std::vector<const CommandSpec *> &specs,
 auto CommandPage(const CommandSpec &spec, const Layout &layout)
     -> std::vector<Line>;
 
+/// What `help pipes` (and `help |`) says: the filters that can follow
+/// any command, the pager's keys, and how long output is paged.
+/// @param layout Width and character set.
+/// @returns The page.
+auto PipesPage(const Layout &layout) -> std::vector<Line>;
+
 /// Answer `help <words>`.
 ///
 /// No words is the overview and `all` is the index. Words that are a
@@ -162,6 +168,7 @@ auto CommandPage(const CommandSpec &spec, const Layout &layout)
 /// that command's page, followed by whatever else starts with them.
 /// Words several commands start with are a listing. Words nothing
 /// starts with are a NoMatch whose hint is the nearest word there is.
+/// `pipes` and `|`, when no command is called that, are PipesPage.
 /// @param tree Registered commands.
 /// @param groups The product's groups, in order.
 /// @param words What was typed after `help`.

@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <format>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,7 @@
 #include <ftxui/screen/terminal.hpp>
 
 #include "einheit/cli/render/foreground.h"
+#include "einheit/cli/render/line_marks.h"
 
 namespace einheit::cli::render {
 namespace {
@@ -323,6 +325,42 @@ auto ScreenText(const ftxui::Screen &screen, const TerminalCaps &caps)
   return out;
 }
 
+// How many lines at the top of a rendered table are its header: the
+// header row, and the line under it when that line is a rule (box
+// drawing or dashes, with or without colour) rather than a row.
+auto HeaderLines(const std::string &text) -> std::size_t {
+  const auto first = text.find('\n');
+  if (first == std::string::npos) return 1;
+  auto end = text.find('\n', first + 1);
+  if (end == std::string::npos) end = text.size();
+  const std::string_view second(text.data() + first + 1, end - first - 1);
+  bool dash = false;
+  for (std::size_t i = 0; i < second.size(); ++i) {
+    const char c = second[i];
+    if (c == '\x1b') {
+      // Skip an SGR sequence.
+      while (i < second.size() && second[i] != 'm') ++i;
+      continue;
+    }
+    if (c == '-' || c == '=') {
+      dash = true;
+    } else if (second.substr(i, 3) == "\u2500" ||
+               second.substr(i, 3) == "\u2501" ||
+               second.substr(i, 3) == "\u2550") {
+      dash = true;
+      i += 2;
+    } else if (second.substr(i, 3) == "\u253c" ||
+               second.substr(i, 3) == "\u2502" ||
+               second.substr(i, 3) == "\u252c" ||
+               second.substr(i, 3) == "\u2534") {
+      i += 2;
+    } else if (c != ' ' && c != '+' && c != '|') {
+      return 1;
+    }
+  }
+  return dash ? 2 : 1;
+}
+
 // `text` with the spaces at the end of every line removed. The last
 // cell's right padding is there to keep a separator off the text on a
 // terminal; in a file or a pipe it is only trailing whitespace.
@@ -418,8 +456,12 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
   // (`--color always` into a pipe) keeps them.
   const bool styled = !caps.force_plain && caps.colors != ColorDepth::None;
   const std::string text = ScreenText(screen, caps);
-  out << (caps.unbounded_width && !styled ? TrimLineEnds(text) : text)
-      << '\n';
+  // The header (and a rule under it, where one is drawn) is what makes
+  // the rows readable, so a pipe filtering this table keeps it
+  // (line_marks.h).
+  out << MarkLines(
+      (caps.unbounded_width && !styled ? TrimLineEnds(text) : text) + '\n',
+      HeaderLines(text));
 
   // Say when the reader is not seeing everything: whenever what is
   // left still needs more columns than it was given, and so some cell
@@ -443,7 +485,9 @@ auto RenderViaFtxui(const Table &t, std::ostream &out,
     // Wrapped to the same budget as the table: a one-line apology
     // twice as wide as the terminal it apologises to is clipped too.
     const std::size_t note_w = budget > 4 ? budget - 2 : 2;
-    for (const auto &l : WrapText(note, note_w)) out << "  " << l << '\n';
+    for (const auto &l : WrapText(note, note_w)) {
+      out << MarkNotice("  " + l + '\n');
+    }
   }
 }
 
@@ -685,11 +729,11 @@ auto RenderError(const std::string &code, const std::string &message,
   if (!caps.unicode) {
     for (const auto &l : WrapWords(std::format("{}: {}", code, message),
                                    text_width)) {
-      renderer.Out() << "[FAIL] " << l << "\n";
+      renderer.Out() << MarkNotice("[FAIL] " + l + "\n");
     }
     for (const auto &l : WrapWords(hint, text_width)) {
       if (hint.empty()) break;
-      renderer.Out() << "       hint: " << l << "\n";
+      renderer.Out() << MarkNotice("       hint: " + l + "\n");
     }
     return;
   }
@@ -740,7 +784,9 @@ auto RenderError(const std::string &code, const std::string &message,
       Dimension::Fixed(screen_w),
       Dimension::Fit(framed, /*extend_beyond_screen=*/true));
   Render(screen, framed);
-  renderer.Out() << ScreenText(screen, caps) << '\n';
+  // An error is never filtered away: `show x | grep y` that failed
+  // says why, not nothing (line_marks.h).
+  renderer.Out() << MarkNotice(ScreenText(screen, caps) + '\n');
 }
 
 auto RenderFormatted(const Table &t, Renderer &renderer) -> void {
