@@ -106,6 +106,11 @@ def tab_after_a_bar_completes_filters(s):
             "-v" in plain(out), out)
     cli.send("\x15")
     cli.flush()
+    out = cli.send("pager ex\t", 1.0)
+    s.check("an argument's choices complete too (`pager ex` to external)",
+            "external" in plain(out), out)
+    cli.send("\x15")
+    cli.flush()
     out = cli.send("show schema |?", 1.0)
     s.check("? after a bar lists the filters with what they do",
             "grep" in plain(out) and "count" in plain(out), out)

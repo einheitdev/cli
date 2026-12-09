@@ -7,6 +7,7 @@
 #include <format>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "einheit/cli/help.h"
 
@@ -48,11 +49,13 @@ auto Interactive(CommandSpec s) -> CommandSpec {
 }
 
 auto WithArg(CommandSpec s, std::string name, std::string help,
-             bool required = true) -> CommandSpec {
+             bool required = true, std::vector<std::string> choices = {})
+    -> CommandSpec {
   ArgSpec a;
   a.name = std::move(name);
   a.help = std::move(help);
   a.required = required;
+  a.choices = std::move(choices);
   s.args.push_back(std::move(a));
   return s;
 }
@@ -155,7 +158,8 @@ auto RegisterCoreGlobals(CommandTree &tree)
                    "Say or set how output longer than the screen is "
                    "shown: `pager builtin`, `pager external` ($PAGER), "
                    "`pager off`. `help pipes` for `| less`"),
-              "mode", "builtin, external or off", /*required=*/false),
+              "mode", "builtin, external or off", /*required=*/false,
+              {"builtin", "external", "off"}),
       // Local-only counterparts to the daemon-owned
       // `daemon restart` / `daemon stop`. Start can't be
       // a wire verb (the daemon is stopped by definition

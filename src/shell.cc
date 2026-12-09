@@ -848,6 +848,27 @@ auto ShowOutput(const Shell &s, const std::string &text,
   }
 }
 
+/// What Tab offers before any `|`: the next command word or schema
+/// path, and the values the command's argument can take (its
+/// `choices`, and what the product adds through CompleteArg).
+auto Completions(const Shell &s, const std::vector<std::string> &preceding,
+                 const std::string &partial) -> std::vector<std::string> {
+  auto out = SuggestCompletions(s.tree, s.adapter->GetSchema(), preceding,
+                                partial);
+  const ProductAdapter *adapter = s.adapter.get();
+  auto values = ArgCompletions(
+      s.tree, preceding, partial,
+      [adapter](const CommandSpec &spec,
+                const std::vector<std::string> &args,
+                std::string_view word) {
+        return adapter->CompleteArg(spec, args, word);
+      });
+  out.insert(out.end(), values.begin(), values.end());
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
 /// How grep marks what it matched: reversed, in the theme's `warn`.
 auto MatchHighlight(const Shell &s) -> pipes::Highlight {
   if (s.caps.force_plain || s.caps.colors == render::ColorDepth::None) {
@@ -1334,8 +1355,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
           }
           return out;
         }
-        return SuggestCompletions(s.tree, s.adapter->GetSchema(),
-                                  preceding, partial);
+        return Completions(s, preceding, partial);
       });
   reader->SetHelp(
       [&](const std::vector<std::string> &preceding,
@@ -1351,8 +1371,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
           }
           return out;
         }
-        auto names = SuggestCompletions(
-            s.tree, s.adapter->GetSchema(), preceding, partial);
+        auto names = Completions(s, preceding, partial);
         std::vector<HelpCandidate> out;
         out.reserve(names.size());
         for (const auto &name : names) {

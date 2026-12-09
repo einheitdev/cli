@@ -12,6 +12,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "einheit/cli/command_tree.h"
@@ -78,6 +79,26 @@ class ProductAdapter {
   /// leaving the browser to send verbs its daemon does not have.
   /// @returns The product's commit surface.
   virtual auto GetCommitSurface() const -> explorer::CommitSurface {
+    return {};
+  }
+
+  /// Values Tab offers for an argument that depend on the box: the
+  /// units `show log` can read, the interfaces there are. Asked at
+  /// the moment Tab is pressed, so keep it cheap (no daemon round trip
+  /// that can hang a key press). The framework adds the argument's own
+  /// ArgSpec::choices and keeps only what starts with `partial`.
+  /// @param spec The command being typed.
+  /// @param args The words typed after its path, before the cursor
+  ///   (`show log fd priority` gives `fd`, `priority`).
+  /// @param partial The word being typed.
+  /// @returns Candidates; the default is none.
+  virtual auto CompleteArg(const CommandSpec &spec,
+                           const std::vector<std::string> &args,
+                           std::string_view partial) const
+      -> std::vector<std::string> {
+    (void)spec;
+    (void)args;
+    (void)partial;
     return {};
   }
 

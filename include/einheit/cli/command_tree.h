@@ -8,7 +8,9 @@
 
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -60,6 +62,11 @@ struct ArgSpec {
   /// the contract; the redactor's name heuristic is only the net that
   /// catches a product which forgot.
   bool secret = false;
+  /// The values Tab offers for this argument (`info`, `warning`,
+  /// `err`). Completion only: a value not in the list is still the
+  /// command's to accept or refuse. Values that depend on the box (a
+  /// unit, an interface) come from ProductAdapter::CompleteArg.
+  std::vector<std::string> choices;
 };
 
 /// Declarative description of one verb/noun command.
@@ -185,6 +192,30 @@ auto Parse(const CommandTree &tree,
 auto SuggestCompletions(const CommandTree &tree,
                         const std::vector<std::string> &preceding,
                         const std::string &partial)
+    -> std::vector<std::string>;
+
+/// Asks a product for the values an argument can take, at the moment
+/// Tab is pressed: the command, the words typed after its path, and
+/// the word being typed. See ProductAdapter::CompleteArg.
+using ArgCompleter = std::function<std::vector<std::string>(
+    const CommandSpec &spec, const std::vector<std::string> &args,
+    std::string_view partial)>;
+
+/// Candidates for an argument's value. The longest registered path
+/// that `preceding` starts with is the command; the words after it are
+/// its arguments so far. The candidates are the `choices` of the
+/// argument at that position (the last one again for a variadic
+/// command), and whatever `product` adds, filtered to those that start
+/// with `partial`, sorted, without duplicates.
+/// @param tree Registered commands.
+/// @param preceding Tokens already accepted.
+/// @param partial The partial token currently being typed.
+/// @param product The product's own completer; may be empty.
+/// @returns Candidates; empty when `preceding` names no command.
+auto ArgCompletions(const CommandTree &tree,
+                    const std::vector<std::string> &preceding,
+                    std::string_view partial,
+                    const ArgCompleter &product = {})
     -> std::vector<std::string>;
 
 /// Schema-aware overload. When the user is typing the argument to

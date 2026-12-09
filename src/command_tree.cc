@@ -360,6 +360,47 @@ auto SuggestCompletions(const CommandTree &tree,
   return out;
 }
 
+auto ArgCompletions(const CommandTree &tree,
+                    const std::vector<std::string> &preceding,
+                    std::string_view partial, const ArgCompleter &product)
+    -> std::vector<std::string> {
+  // The longest path the words start with is the command.
+  const CommandSpec *spec = nullptr;
+  std::size_t path_words = 0;
+  std::string path;
+  for (std::size_t n = 1; n <= preceding.size(); ++n) {
+    if (n > 1) path += ' ';
+    path += preceding[n - 1];
+    if (const auto it = tree.by_path.find(path); it != tree.by_path.end()) {
+      spec = &it->second;
+      path_words = n;
+    }
+  }
+  if (spec == nullptr) return {};
+  const std::vector<std::string> args(
+      preceding.begin() + static_cast<long>(path_words), preceding.end());
+  std::vector<std::string> out;
+  if (!spec->args.empty()) {
+    std::size_t at = args.size();
+    if (at >= spec->args.size() && spec->variadic) {
+      at = spec->args.size() - 1;
+    }
+    if (at < spec->args.size()) {
+      for (const auto &c : spec->args[at].choices) {
+        if (c.starts_with(partial)) out.push_back(c);
+      }
+    }
+  }
+  if (product) {
+    for (auto &c : product(*spec, args, partial)) {
+      if (c.starts_with(partial)) out.push_back(std::move(c));
+    }
+  }
+  std::sort(out.begin(), out.end());
+  out.erase(std::unique(out.begin(), out.end()), out.end());
+  return out;
+}
+
 auto SuggestCompletions(const CommandTree &tree,
                         const schema::Schema &schema,
                         const std::vector<std::string> &preceding,
