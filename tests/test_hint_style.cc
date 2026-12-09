@@ -44,6 +44,24 @@ TEST(HintStyle, TheTerminalsOwnForegroundUnderlinedAtSixteen) {
   EXPECT_TRUE(style.underline);
 }
 
+TEST(HintStyle, InTheThemesDimWhereThereAre256Colours) {
+  // The console's terminal: colour 8, which it paints its muted grey.
+  EXPECT_EQ(HintStyleFor(ColorDepth::Ansi256, render::EinheitAnsiTheme()),
+            (HintStyle{.xterm = 8, .underline = false}));
+  // RGB: the nearest index.
+  const auto dark = render::EinheitDarkTheme();
+  EXPECT_EQ(HintStyleFor(ColorDepth::TrueColor, dark).xterm,
+            render::XtermIndex(dark.dim));
+  // A dim that is the foreground keeps the fixed grey.
+  auto plain = dark;
+  plain.dim = ftxui::Color::Default;
+  EXPECT_EQ(HintStyleFor(ColorDepth::Ansi256, plain),
+            HintStyleFor(ColorDepth::Ansi256));
+  // Below 256 colours the theme does not matter.
+  EXPECT_EQ(HintStyleFor(ColorDepth::Ansi16, dark),
+            HintStyleFor(ColorDepth::Ansi16));
+}
+
 TEST(HintStyle, PlainWithoutColour) {
   EXPECT_EQ(HintStyleFor(ColorDepth::None), HintStyle{});
 }

@@ -497,17 +497,17 @@ auto JsonEscape(const std::string &s) -> std::string {
   return out;
 }
 
-// Punctuation is muted, and muted is never ANSI colour 8: see
-// kMutedXterm. At sixteen colours it is left in the terminal's own
-// foreground.
+// Punctuation is the theme's `dim` (DimSgr): at sixteen colours it
+// is left in the terminal's own foreground.
 auto RenderJson(const Table &t, std::ostream &out,
-                const TerminalCaps &caps) -> void {
+                const TerminalCaps &caps, const Theme &theme) -> void {
   const bool colorize =
       !caps.force_plain && caps.colors != ColorDepth::None;
   constexpr const char *kKey = "\x1b[36m";
   constexpr const char *kStr = "\x1b[32m";
   constexpr const char *kReset = "\x1b[0m";
-  const std::string punct = colorize ? MutedSgr(caps.colors) : "";
+  const std::string punct =
+      colorize ? DimSgr(theme, caps.colors) : "";
   const char *ck = colorize ? kKey : "";
   const char *cs = colorize ? kStr : "";
   const char *cp = punct.c_str();
@@ -531,12 +531,12 @@ auto RenderJson(const Table &t, std::ostream &out,
 }
 
 auto RenderYaml(const Table &t, std::ostream &out,
-                const TerminalCaps &caps) -> void {
+                const TerminalCaps &caps, const Theme &theme) -> void {
   const bool colorize =
       !caps.force_plain && caps.colors != ColorDepth::None;
   constexpr const char *kKey = "\x1b[36m";
   constexpr const char *kReset = "\x1b[0m";
-  const std::string dash = colorize ? MutedSgr(caps.colors) : "";
+  const std::string dash = colorize ? DimSgr(theme, caps.colors) : "";
   const char *ck = colorize ? kKey : "";
   const char *cd = dash.c_str();
   const char *cr = colorize ? kReset : "";
@@ -745,10 +745,12 @@ auto RenderError(const std::string &code, const std::string &message,
 auto RenderFormatted(const Table &t, Renderer &renderer) -> void {
   switch (renderer.Format()) {
     case OutputFormat::Json:
-      RenderJson(t, renderer.Out(), renderer.Caps());
+      RenderJson(t, renderer.Out(), renderer.Caps(),
+                 renderer.GetTheme());
       return;
     case OutputFormat::Yaml:
-      RenderYaml(t, renderer.Out(), renderer.Caps());
+      RenderYaml(t, renderer.Out(), renderer.Caps(),
+                 renderer.GetTheme());
       return;
     case OutputFormat::Set:
       RenderSet(t, renderer.Out());

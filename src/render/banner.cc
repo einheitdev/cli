@@ -108,8 +108,20 @@ auto UnicodeBanner(const BannerInfo &info, std::uint16_t width,
     return s;
   };
   std::vector<Element> info_lines;
-  info_lines.push_back(text(to_lower(info.product_name)) | bold |
-                       color(theme.emphasis));
+  // With a product colour, the first word of the name (the product's
+  // letter, "f" of "f firewall") is drawn in it.
+  const auto name = to_lower(info.product_name);
+  const auto space = name.find(' ');
+  if (theme.brand && space != std::string::npos) {
+    info_lines.push_back(hbox({
+        text(name.substr(0, space)) | bold | color(*theme.brand),
+        text(name.substr(space)) | bold | color(theme.emphasis),
+    }));
+  } else if (theme.brand) {
+    info_lines.push_back(text(name) | bold | color(*theme.brand));
+  } else {
+    info_lines.push_back(text(name) | bold | color(theme.emphasis));
+  }
   info_lines.push_back(
       text(std::format("adapter: {}   version: {}",
                        info.adapter_name, info.version)) |

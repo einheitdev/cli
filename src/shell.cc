@@ -501,8 +501,12 @@ auto PromptFor(const Shell &s, const ProductMetadata &meta,
   const auto user_color = render::FgAnsi(theme.prompt_user);
   const auto at_color = render::FgAnsi(theme.prompt_at);
   const auto host_color = render::FgAnsi(theme.prompt_host);
-  const auto mode_color = render::FgAnsi(
-      s.session.in_configure ? theme.warn : theme.accent);
+  // The glyph is the product's colour, bold, when the theme carries
+  // one; configure mode is always `warn`.
+  const auto mode_color =
+      s.session.in_configure ? render::FgAnsi(theme.warn)
+      : theme.brand          ? "\x1b[1m" + render::FgAnsi(*theme.brand)
+                             : render::FgAnsi(theme.accent);
 
   std::string prefix;
   if (s.caller.user.empty()) {
@@ -1181,7 +1185,7 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
 
   // replxx colours its menus and its hint itself, so it needs the
   // caps verdict: whether to colour at all, and how deep.
-  auto reader = NewLineReader(s.caps);
+  auto reader = NewLineReader(s.caps, SessionTheme(s));
   reader->SeedHistory(CommandLines(history));
   reader->SetCompletion(
       [&](const std::vector<std::string> &preceding,
@@ -1726,10 +1730,10 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
                           render::Priority::Medium);
         const auto descs =
             std::unordered_map<std::string, std::string>{
-                {"einheit", "the web console's dark palette"},
+                {"einheit", "mono with signals, dark"},
                 {"einheit-ansi",
-                 "the console's, in the terminal's 16 colours"},
-                {"einheit-light", "the web console's light palette"},
+                 "mono with signals, in the terminal's 16 colours"},
+                {"einheit-light", "mono with signals, light"},
                 {"forest", "earthy greens + moss"},
                 {"high-contrast", "near-mono, max legibility"},
                 {"ocean", "cool blues + teal"},
@@ -1751,7 +1755,8 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
                               "try: theme list", renderer);
         } else {
           const auto &name = parsed->args[0];
-          auto picked = render::NamedTheme(name);
+          auto picked = s.named_theme ? s.named_theme(name)
+                                      : render::NamedTheme(name);
           if (!picked) {
             render::RenderError(
                 "theme", std::format("unknown theme '{}'", name),

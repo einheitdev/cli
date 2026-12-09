@@ -144,24 +144,34 @@ TEST(Theme, AtSixteenColoursTheGreyRolesAreTheTerminalsForeground) {
   EXPECT_EQ(same.emphasis, OceanTheme().emphasis);
 }
 
-TEST(Theme, EinheitTakesTheConsolesTokens) {
-  // :root and [data-theme="light"] in einheit-ui's console.css.
+TEST(Theme, EinheitIsMonoWithSignals) {
   const auto dark = EinheitDarkTheme();
+  const auto light = EinheitLightTheme();
+  // The signals: the console's green, amber and red-text.
   EXPECT_EQ(dark.good, ftxui::Color::RGB(0x7F, 0xD6, 0xA8));
   EXPECT_EQ(dark.warn, ftxui::Color::RGB(0xE6, 0xC0, 0x7B));
   EXPECT_EQ(dark.bad, ftxui::Color::RGB(0xFF, 0x7A, 0x70));
-  EXPECT_EQ(dark.info, ftxui::Color::RGB(0x7D, 0xB4, 0xFF));
-  EXPECT_EQ(dark.dim, ftxui::Color::RGB(0x9A, 0x9D, 0xA3));
-  const auto light = EinheitLightTheme();
   EXPECT_EQ(light.good, ftxui::Color::RGB(0x1A, 0x7F, 0x52));
   EXPECT_EQ(light.warn, ftxui::Color::RGB(0x8A, 0x5A, 0x00));
   EXPECT_EQ(light.bad, ftxui::Color::RGB(0xC9, 0x30, 0x2A));
-  EXPECT_EQ(light.info, ftxui::Color::RGB(0x25, 0x63, 0xC9));
-  EXPECT_EQ(light.dim, ftxui::Color::RGB(0x5A, 0x5A, 0x57));
-  // Ink on paper: no hue for the logo, the prompt glyph or emphasis.
+  // Everything else is greys.
+  EXPECT_EQ(dark.dim, ftxui::Color::RGB(0x8A, 0x8A, 0x85));
+  EXPECT_EQ(dark.info, ftxui::Color::RGB(0xB8, 0xB7, 0xB1));
+  EXPECT_EQ(dark.border, ftxui::Color::RGB(0x4A, 0x4A, 0x47));
+  EXPECT_EQ(dark.prompt_at, ftxui::Color::RGB(0x8A, 0x8A, 0x85));
+  EXPECT_EQ(dark.prompt_host, ftxui::Color::RGB(0xB8, 0xB7, 0xB1));
+  EXPECT_EQ(light.dim, ftxui::Color::RGB(0x6E, 0x6E, 0x6A));
+  EXPECT_EQ(light.info, ftxui::Color::RGB(0x3D, 0x3D, 0x3A));
+  EXPECT_EQ(light.border, ftxui::Color::RGB(0xB9, 0xB9, 0xB3));
+  EXPECT_EQ(light.prompt_at, ftxui::Color::RGB(0x6E, 0x6E, 0x6A));
+  EXPECT_EQ(light.prompt_host, ftxui::Color::RGB(0x3D, 0x3D, 0x3A));
+  // Ink: the logo, the prompt's user and glyph, emphasis. And no
+  // product colour: red is a product's to add.
   for (const auto &t : {dark, light, EinheitAnsiTheme()}) {
     EXPECT_EQ(t.accent, ftxui::Color::Default);
     EXPECT_EQ(t.emphasis, ftxui::Color::Default);
+    EXPECT_EQ(t.prompt_user, ftxui::Color::Default);
+    EXPECT_FALSE(t.brand.has_value());
   }
 }
 
@@ -170,14 +180,15 @@ TEST(Theme, EinheitAnsiIsPlainIndicesTheTerminalPaints) {
   EXPECT_EQ(FgAnsi(t.good), "\x1b[32m");
   EXPECT_EQ(FgAnsi(t.warn), "\x1b[33m");
   EXPECT_EQ(FgAnsi(t.bad), "\x1b[31m");
-  EXPECT_EQ(FgAnsi(t.info), "\x1b[34m");
-  EXPECT_EQ(FgAnsi(t.prompt_user), "\x1b[35m");
-  EXPECT_EQ(FgAnsi(t.prompt_host), "\x1b[36m");
+  // The greys the console's terminal makes greys: 7, 8 and 0.
+  EXPECT_EQ(FgAnsi(t.info), "\x1b[37m");
+  EXPECT_EQ(FgAnsi(t.prompt_host), "\x1b[37m");
   EXPECT_EQ(FgAnsi(t.dim), "\x1b[90m");
+  EXPECT_EQ(FgAnsi(t.prompt_at), "\x1b[90m");
+  EXPECT_EQ(FgAnsi(t.border), "\x1b[30m");
   // The terminal's own foreground.
   EXPECT_EQ(FgAnsi(t.accent), "\x1b[39m");
-  // At 256 colours ForDepth leaves it alone: colour 8 is the muted
-  // grey of the terminal that chose this theme.
+  // At 256 colours ForDepth leaves it alone.
   EXPECT_EQ(ForDepth(t, ColorDepth::Ansi256).dim, ftxui::Color::GrayDark);
 }
 
@@ -189,9 +200,9 @@ TEST(Theme, PickEinheitThemeSuitsTheTerminal) {
   TerminalCaps sixteen;
   sixteen.colors = ColorDepth::Ansi16;
 
-  EXPECT_EQ(PickEinheitTheme(rgb, false).good, EinheitDarkTheme().good);
-  EXPECT_EQ(PickEinheitTheme(cube, false).good, EinheitDarkTheme().good);
-  EXPECT_EQ(PickEinheitTheme(rgb, true).good, EinheitLightTheme().good);
+  EXPECT_EQ(PickEinheitTheme(rgb, false).dim, EinheitDarkTheme().dim);
+  EXPECT_EQ(PickEinheitTheme(cube, false).dim, EinheitDarkTheme().dim);
+  EXPECT_EQ(PickEinheitTheme(rgb, true).dim, EinheitLightTheme().dim);
   // The console's own terminal: indices, whatever the depth or
   // background.
   for (const auto &caps : {rgb, cube, sixteen}) {
@@ -201,23 +212,75 @@ TEST(Theme, PickEinheitThemeSuitsTheTerminal) {
       EXPECT_EQ(t.dim, ftxui::Color::GrayDark);
     }
   }
-  // Sixteen colours of the terminal's own: indices, and no palette
-  // grey for text.
+  // Sixteen colours of the terminal's own: the signals, and no
+  // palette grey for anything.
   const auto own = PickEinheitTheme(sixteen, false);
   EXPECT_EQ(own.good, ftxui::Color::Green);
-  EXPECT_EQ(own.dim, ftxui::Color::Default);
-  EXPECT_EQ(own.border, ftxui::Color::Default);
-  EXPECT_EQ(own.prompt_at, ftxui::Color::Default);
+  const ftxui::Color greys[] = {
+      ftxui::Color::Black, ftxui::Color::GrayLight,
+      ftxui::Color::GrayDark, ftxui::Color::White};
+  for (const auto &grey : greys) {
+    for (const auto &role : {own.dim, own.info, own.border, own.emphasis,
+                             own.accent, own.prompt_user, own.prompt_at,
+                             own.prompt_host}) {
+      EXPECT_NE(role, grey);
+    }
+  }
+}
+
+TEST(Theme, XtermIndexOfEachKindOfColour) {
+  EXPECT_FALSE(XtermIndex(ftxui::Color::Default).has_value());
+  EXPECT_EQ(XtermIndex(ftxui::Color::Red), 1);
+  EXPECT_EQ(XtermIndex(ftxui::Color::GrayDark), 8);
+  EXPECT_EQ(XtermIndex(ftxui::Color::RedLight), 9);
+  EXPECT_EQ(XtermIndex(ftxui::Color::Palette256::Grey50), 244);
+  // RGB: the nearest of the cube or the ramp.
+  EXPECT_EQ(XtermIndex(ftxui::Color::RGB(0x80, 0x80, 0x80)), 244);
+  EXPECT_EQ(XtermIndex(ftxui::Color::RGB(255, 0, 0)), 196);
+  EXPECT_EQ(XtermIndex(ftxui::Color::RGB(0, 0, 0)), 16);
+  EXPECT_EQ(NearestXterm(0x8A, 0x8A, 0x8A), 245);
+}
+
+TEST(Theme, DimSgrIsTheThemesDim) {
+  const auto dark = EinheitDarkTheme();
+  EXPECT_EQ(DimSgr(dark, ColorDepth::TrueColor), FgAnsi(dark.dim));
+  EXPECT_EQ(DimSgr(EinheitAnsiTheme(), ColorDepth::Ansi256), "\x1b[90m");
+  // A theme whose dim is the foreground still gets the fixed grey.
+  Theme plain = dark;
+  plain.dim = ftxui::Color::Default;
+  EXPECT_EQ(DimSgr(plain, ColorDepth::Ansi256),
+            MutedSgr(ColorDepth::Ansi256));
+  // Nothing at sixteen colours, as MutedSgr.
+  EXPECT_EQ(DimSgr(dark, ColorDepth::Ansi16), "");
+  EXPECT_EQ(DimSgr(dark, ColorDepth::None), "");
+}
+
+TEST(Theme, NoShippedThemeCarriesABrand) {
+  for (const auto &name : NamedThemeList()) {
+    EXPECT_FALSE(NamedTheme(name)->brand.has_value()) << name;
+  }
+}
+
+TEST(Theme, ABrandIsReadFromAThemeFile) {
+  TmpDir dir;
+  const auto path = dir.Path() + "/t.yaml";
+  std::ofstream(path) << "brand: \"#ff5a4e\"\n";
+  const auto t = LoadTheme(path, EinheitDarkTheme());
+  ASSERT_TRUE(t.has_value());
+  ASSERT_TRUE(t->brand.has_value());
+  EXPECT_EQ(*t->brand, ftxui::Color::RGB(0xFF, 0x5A, 0x4E));
+  // The rest is the base.
+  EXPECT_EQ(t->good, EinheitDarkTheme().good);
 }
 
 TEST(Theme, EinheitIsNamedAndListed) {
   for (const char *name : {"einheit", "EINHEIT", "einheit-dark"}) {
     const auto t = NamedTheme(name);
     ASSERT_TRUE(t.has_value()) << name;
-    EXPECT_EQ(t->good, EinheitDarkTheme().good);
+    EXPECT_EQ(t->dim, EinheitDarkTheme().dim);
   }
   ASSERT_TRUE(NamedTheme("einheit-light").has_value());
-  EXPECT_EQ(NamedTheme("einheit-light")->good, EinheitLightTheme().good);
+  EXPECT_EQ(NamedTheme("einheit-light")->dim, EinheitLightTheme().dim);
   ASSERT_TRUE(NamedTheme("einheit-ansi").has_value());
   EXPECT_EQ(NamedTheme("einheit-ansi")->good, ftxui::Color::Green);
   // The others stay.

@@ -10,6 +10,7 @@
 #include <chrono>
 #include <cstddef>
 #include <expected>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -60,6 +61,11 @@ struct Shell {
   /// Colour palette used by every renderer in the shell. If left
   /// default-constructed, RunShell picks one via PickTheme(caps).
   std::optional<render::Theme> theme;
+  /// How `theme use <name>` turns a name into a theme. Unset:
+  /// render::NamedTheme. A product sets it to add its own colour
+  /// (`Theme::brand`) to the themes it draws in.
+  std::function<std::optional<render::Theme>(const std::string &)>
+      named_theme;
   /// Candidate-config session state.
   Session session;
   /// Resolved caller identity for this session.

@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "einheit/cli/render/terminal_caps.h"
+#include "einheit/cli/render/theme.h"
 
 namespace einheit::cli {
 
@@ -50,6 +51,16 @@ struct HintStyle {
 /// @param depth What the terminal can show.
 /// @returns The style; plain for `ColorDepth::None`.
 auto HintStyleFor(render::ColorDepth depth) -> HintStyle;
+
+/// The hint in a theme's `dim`, the colour of everything else that is
+/// muted. At 256 colours or more it is the xterm index of `dim`
+/// (kMutedXterm when `dim` is the terminal's foreground); below that,
+/// as HintStyleFor(depth).
+/// @param depth What the terminal can show.
+/// @param theme The session's theme.
+/// @returns The style.
+auto HintStyleFor(render::ColorDepth depth, const render::Theme &theme)
+    -> HintStyle;
 
 /// Called on tab-complete with the tokens already entered and the
 /// partial token being typed. Returns the candidate list.
@@ -129,6 +140,15 @@ auto NewLineReader(bool no_color = false)
 /// @param caps The terminal, as the renderer sees it.
 /// @returns Owned LineReader.
 auto NewLineReader(const render::TerminalCaps &caps)
+    -> std::unique_ptr<LineReader>;
+
+/// The same, with the hint in the theme's `dim` (HintStyleFor(depth,
+/// theme)).
+/// @param caps The terminal, as the renderer sees it.
+/// @param theme The session's theme.
+/// @returns Owned LineReader.
+auto NewLineReader(const render::TerminalCaps &caps,
+                   const render::Theme &theme)
     -> std::unique_ptr<LineReader>;
 
 }  // namespace einheit::cli

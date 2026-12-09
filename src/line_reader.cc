@@ -572,6 +572,16 @@ auto HintStyleFor(render::ColorDepth depth) -> HintStyle {
   return {};
 }
 
+auto HintStyleFor(render::ColorDepth depth, const render::Theme &theme)
+    -> HintStyle {
+  auto style = HintStyleFor(depth);
+  if (!style.xterm) return style;
+  if (const auto index = render::XtermIndex(theme.dim)) {
+    style.xterm = *index;
+  }
+  return style;
+}
+
 auto NewLineReader(bool no_color) -> std::unique_ptr<LineReader> {
   render::TerminalCaps caps;
   // Nothing is known about the terminal but that it has colour: the
@@ -591,6 +601,18 @@ auto NewLineReader(const render::TerminalCaps &caps)
       caps.force_plain || caps.colors == render::ColorDepth::None;
   return std::make_unique<ReplxxReader>(
       no_color, no_color ? HintStyle{} : HintStyleFor(caps.colors));
+}
+
+auto NewLineReader(const render::TerminalCaps &caps,
+                   const render::Theme &theme)
+    -> std::unique_ptr<LineReader> {
+  if (::isatty(STDIN_FILENO) == 0) {
+    return std::make_unique<StdinReader>();
+  }
+  const bool no_color =
+      caps.force_plain || caps.colors == render::ColorDepth::None;
+  return std::make_unique<ReplxxReader>(
+      no_color, no_color ? HintStyle{} : HintStyleFor(caps.colors, theme));
 }
 
 }  // namespace einheit::cli

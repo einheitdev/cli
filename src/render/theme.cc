@@ -11,9 +11,11 @@
 #include <exception>
 #include <filesystem>
 #include <format>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include <yaml-cpp/yaml.h>
 
@@ -228,62 +230,63 @@ auto HighContrastTheme() -> Theme {
 }
 
 auto EinheitDarkTheme() -> Theme {
-  // The console's dark palette, :root in assets/console/console.css
-  // of einheit-ui. Each role takes the token the console gives the
-  // same job: --c-green healthy, --c-amber unconfirmed, --c-red-text
-  // a drop or failure, --c-blue a label, --c-muted secondary text,
-  // --c-dim rules, --c-violet and --c-cyan the prompt's user and host.
-  // Emphasis and the accent (logo, prompt glyph) are the terminal's
-  // own foreground, which in the console's terminal is --c-text:
-  // einheit is ink on paper, and red is the product's colour.
+  // Mono with signals: ink and greys for everything structural, a hue
+  // only where something is good, changing or wrong. The ground is
+  // einheit black (#111111) under white (#f2f1ec), the terminal's
+  // own foreground; emphasis, the logo, the prompt's user and glyph
+  // are that foreground. The signals are the console's own
+  // (console.css: --c-green, --c-amber, --c-red-text). No red but
+  // `bad`: red is a product's colour (`brand`), not einheit's.
   Theme t;
   t.good = Rgb(0x7FD6A8);
   t.warn = Rgb(0xE6C07B);
   t.bad = Rgb(0xFF7A70);
-  t.dim = Rgb(0x9A9DA3);
+  t.dim = Rgb(0x8A8A85);
   t.emphasis = ftxui::Color::Default;
-  t.info = Rgb(0x7DB4FF);
-  t.border = Rgb(0x6C7077);
+  t.info = Rgb(0xB8B7B1);
+  t.border = Rgb(0x4A4A47);
   t.accent = ftxui::Color::Default;
-  t.prompt_user = Rgb(0xB9A7F0);
-  t.prompt_at = Rgb(0x9A9DA3);
-  t.prompt_host = Rgb(0x7FD3E0);
+  t.prompt_user = ftxui::Color::Default;
+  t.prompt_at = Rgb(0x8A8A85);
+  t.prompt_host = Rgb(0xB8B7B1);
   return t;
 }
 
 auto EinheitLightTheme() -> Theme {
-  // The same tokens from [data-theme="light"] in console.css.
+  // The same on the console's paper (#f6f6f3 under #111111).
   Theme t;
   t.good = Rgb(0x1A7F52);
   t.warn = Rgb(0x8A5A00);
   t.bad = Rgb(0xC9302A);
-  t.dim = Rgb(0x5A5A57);
+  t.dim = Rgb(0x6E6E6A);
   t.emphasis = ftxui::Color::Default;
-  t.info = Rgb(0x2563C9);
-  t.border = Rgb(0x7D7D78);
+  t.info = Rgb(0x3D3D3A);
+  t.border = Rgb(0xB9B9B3);
   t.accent = ftxui::Color::Default;
-  t.prompt_user = Rgb(0x6B4FC8);
-  t.prompt_at = Rgb(0x5A5A57);
-  t.prompt_host = Rgb(0x0F7A8A);
+  t.prompt_user = ftxui::Color::Default;
+  t.prompt_at = Rgb(0x6E6E6A);
+  t.prompt_host = Rgb(0x3D3D3A);
   return t;
 }
 
 auto EinheitAnsiTheme() -> Theme {
   // Plain indices, never an RGB value: the terminal's palette decides
-  // what each looks like. The web console's terminal sets 1 to 6 to
-  // --c-red, green, amber, blue, violet and cyan, and 8 to --c-muted.
+  // what each looks like. The web console's terminal paints them from
+  // the page: 1, 2 and 3 are --c-red-text, --c-green and --c-amber;
+  // the greys are 7 (--c-text2: labels, the host), 8 (--c-muted:
+  // dim, the `@`) and 0 (--c-border-strong: rules).
   Theme t;
   t.good = ftxui::Color::Green;
   t.warn = ftxui::Color::Yellow;
   t.bad = ftxui::Color::Red;
   t.dim = ftxui::Color::GrayDark;
   t.emphasis = ftxui::Color::Default;
-  t.info = ftxui::Color::Blue;
-  t.border = ftxui::Color::GrayDark;
+  t.info = ftxui::Color::GrayLight;
+  t.border = ftxui::Color::Black;
   t.accent = ftxui::Color::Default;
-  t.prompt_user = ftxui::Color::Magenta;
+  t.prompt_user = ftxui::Color::Default;
   t.prompt_at = ftxui::Color::GrayDark;
-  t.prompt_host = ftxui::Color::Cyan;
+  t.prompt_host = ftxui::Color::GrayLight;
   return t;
 }
 
@@ -293,9 +296,15 @@ auto PickEinheitTheme(const TerminalCaps &caps, bool prefer_light,
                    (caps.colors == ColorDepth::TrueColor ||
                     caps.colors == ColorDepth::Ansi256);
   if (palette_terminal) return EinheitAnsiTheme();
-  // A terminal of sixteen colours whose palette is its own: colour 8
-  // may be its background, so the grey roles are its foreground.
-  if (!rgb) return ForDepth(EinheitAnsiTheme(), caps.colors);
+  if (!rgb) {
+    // A terminal of sixteen colours whose palette is its own: any of
+    // its greys may be its background, so every grey role is its
+    // foreground and only the signals keep a colour.
+    auto t = ForDepth(EinheitAnsiTheme(), caps.colors);
+    t.info = ftxui::Color::Default;
+    t.prompt_host = ftxui::Color::Default;
+    return t;
+  }
   return prefer_light ? EinheitLightTheme() : EinheitDarkTheme();
 }
 
@@ -401,6 +410,66 @@ auto ForDepth(Theme theme, ColorDepth depth) -> Theme {
   return theme;
 }
 
+auto XtermIndex(ftxui::Color c) -> std::optional<int> {
+  // FTXUI says what a colour is only by how it prints it: "39" for
+  // the default, "3N"/"9N" for the sixteen, "38;5;N" for the cube and
+  // "38;2;R;G;B" for RGB.
+  const std::string p = c.Print(/*is_background_color=*/false);
+  std::vector<int> n;
+  std::size_t at = 0;
+  while (at < p.size()) {
+    const auto semi = p.find(';', at);
+    const auto part = p.substr(at, semi == std::string::npos
+                                       ? std::string::npos
+                                       : semi - at);
+    try {
+      n.push_back(std::stoi(part));
+    } catch (...) {
+      return std::nullopt;
+    }
+    if (semi == std::string::npos) break;
+    at = semi + 1;
+  }
+  if (n.size() == 1 && n[0] >= 30 && n[0] <= 37) return n[0] - 30;
+  if (n.size() == 1 && n[0] >= 90 && n[0] <= 97) return n[0] - 90 + 8;
+  if (n.size() == 3 && n[0] == 38 && n[1] == 5) return n[2];
+  if (n.size() == 5 && n[0] == 38 && n[1] == 2) {
+    return NearestXterm(n[2], n[3], n[4]);
+  }
+  return std::nullopt;
+}
+
+auto NearestXterm(int r, int g, int b) -> int {
+  // The 6x6x6 cube (16 to 231) and the grey ramp (232 to 255), as
+  // xterm defines them; whichever is closer.
+  constexpr int kLevels[] = {0, 95, 135, 175, 215, 255};
+  auto level = [&](int v) {
+    int best = 0;
+    for (int i = 1; i < 6; ++i) {
+      if (std::abs(kLevels[i] - v) < std::abs(kLevels[best] - v)) {
+        best = i;
+      }
+    }
+    return best;
+  };
+  auto dist = [&](int x, int y, int z) {
+    return (x - r) * (x - r) + (y - g) * (y - g) + (z - b) * (z - b);
+  };
+  const int cr = level(r), cg = level(g), cb = level(b);
+  const int cube = 16 + 36 * cr + 6 * cg + cb;
+  const int cube_d = dist(kLevels[cr], kLevels[cg], kLevels[cb]);
+  const int mean = (r + g + b) / 3;
+  const int step = std::clamp((mean - 8 + 5) / 10, 0, 23);
+  const int grey = 8 + 10 * step;
+  return dist(grey, grey, grey) < cube_d ? 232 + step : cube;
+}
+
+auto DimSgr(const Theme &theme, ColorDepth depth) -> std::string {
+  if (!MutedXterm(depth)) return "";
+  if (theme.dim == ftxui::Color::Default) return MutedSgr(depth);
+  return FgAnsi(theme.dim);
+}
+
 auto FgAnsi(ftxui::Color c) -> std::string {
   // FTXUI has Color::Print(background) returning an SGR. Wrap it in
   // ESC[..m brackets — Print returns only the payload digits.
@@ -441,6 +510,10 @@ auto LoadTheme(const std::string &path, Theme base)
     ReadColor(doc, "prompt_user", t.prompt_user);
     ReadColor(doc, "prompt_at", t.prompt_at);
     ReadColor(doc, "prompt_host", t.prompt_host);
+    if (doc["brand"]) {
+      t.brand = ParseColor(doc["brand"].as<std::string>(),
+                           t.brand.value_or(t.accent));
+    }
     return t;
   } catch (const YAML::Exception &e) {
     return std::unexpected(

@@ -41,6 +41,12 @@ struct Theme {
   ftxui::Color prompt_user;  // the `user` part of user@target
   ftxui::Color prompt_at;    // the `@` separator
   ftxui::Color prompt_host;  // the `target` / `host` part
+  /// A product's own colour, drawn bold on the prompt's glyph and on
+  /// the first word of the product's name in the banner (the "f" of
+  /// "f firewall"). Unset, as in every theme the framework ships, the
+  /// glyph is `accent` and the name `emphasis`: a product adds its
+  /// colour to a theme, a theme does not carry one.
+  std::optional<ftxui::Color> brand;
 };
 
 /// Rich 24-bit dark palette — primary theme on dark terminals.
@@ -69,26 +75,27 @@ auto SolarizedDarkTheme() -> Theme;
 /// hue — good for projectors or accessibility).
 auto HighContrastTheme() -> Theme;
 
-/// The "einheit" theme on a dark terminal: the einheit web console's
-/// own dark palette (assets/console/console.css in einheit-ui), so a
-/// product's CLI reads like the console around it. einheit is ink on
-/// paper, so the logo and prompt glyph are the terminal's own
-/// foreground, not a hue.
+/// The "einheit" theme on a dark terminal: mono with signals. Ink
+/// and greys for everything structural (the logo, the prompt, labels,
+/// rules, headers in bold foreground), and a hue only for state:
+/// good, warn and bad, in the web console's own green, amber and red
+/// (assets/console/console.css in einheit-ui). It has no `brand`:
+/// red is a product's colour, which the product adds.
 /// @returns Truecolor dark theme.
 auto EinheitDarkTheme() -> Theme;
 
-/// The "einheit" theme on a light terminal: the console's light
-/// palette.
+/// The "einheit" theme on a light terminal, the console's paper.
 /// @returns Truecolor light theme.
 auto EinheitLightTheme() -> Theme;
 
-/// The "einheit" theme as ANSI colour indices only. A terminal that
-/// sets its own sixteen colours from the console's palette (the web
-/// console's terminal does, from its CSS) then draws it in exactly
-/// the page's colours, dark or light, and follows the page when it
-/// switches. Muted roles are colour 8, which that terminal maps to
-/// the console's muted grey; at sixteen colours ForDepth turns them
-/// into the terminal's foreground, as it does for any theme.
+/// The "einheit" theme as ANSI colour indices only, for a terminal
+/// that paints its sixteen colours from the console's palette (the
+/// web console's terminal does, from its CSS): the output then is the
+/// page's colours, dark or light, and follows the page when it
+/// switches. Its greys are colours 7 (labels, the host), 8 (dim, the
+/// `@`) and 0 (rules), which only such a terminal makes greys; in any
+/// other terminal of sixteen colours PickEinheitTheme draws them in
+/// the terminal's foreground.
 /// @returns ANSI theme.
 auto EinheitAnsiTheme() -> Theme;
 
@@ -138,6 +145,28 @@ auto DetectLightTerminal() -> bool;
 /// @returns The theme that best matches the current terminal.
 auto PickTheme(const TerminalCaps &caps, bool prefer_light = false)
     -> Theme;
+
+/// The xterm-256 index nearest an RGB colour, from the 6x6x6 cube
+/// or the grey ramp.
+/// @param r Red, 0 to 255.
+/// @param g Green, 0 to 255.
+/// @param b Blue, 0 to 255.
+/// @returns An index from 16 to 255.
+auto NearestXterm(int r, int g, int b) -> int;
+
+/// The xterm-256 index a colour is drawn in: its own for one of the
+/// sixteen or of the cube, the nearest for RGB.
+/// @param c Colour.
+/// @returns The index, or nothing for `Color::Default`.
+auto XtermIndex(ftxui::Color c) -> std::optional<int>;
+
+/// The SGR sequence for muted text written without the FTXUI screen
+/// layer (JSON punctuation): the theme's `dim` where the terminal has
+/// 256 colours or more, else nothing, as MutedSgr decides.
+/// @param theme The session's theme.
+/// @param depth What the terminal can show.
+/// @returns An SGR sequence, or "" for the terminal's own foreground.
+auto DimSgr(const Theme &theme, ColorDepth depth) -> std::string;
 
 /// Produce a raw ANSI SGR sequence for the given foreground colour,
 /// suitable for use in prompts and status lines drawn without the
