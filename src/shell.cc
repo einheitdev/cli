@@ -894,9 +894,7 @@ class PipeCapture {
         previous_(std::cout.rdbuf(buf_.rdbuf())),
         marks_(render::SetLineMarks(true)) {}
   ~PipeCapture() {
-    std::cout.flush();
-    std::cout.rdbuf(previous_);
-    render::SetLineMarks(marks_);
+    Suspend();
     try {
       auto lines = pipes::SplitOutput(buf_.str());
       const auto highlight = MatchHighlight(s_);
@@ -913,6 +911,20 @@ class PipeCapture {
   }
   PipeCapture(const PipeCapture &) = delete;
   auto operator=(const PipeCapture &) -> PipeCapture & = delete;
+
+  /// Give the terminal back for a question the operator has to see
+  /// and answer (the shell's retry prompt), not the pipe.
+  auto Suspend() -> void {
+    std::cout.flush();
+    std::cout.rdbuf(previous_);
+    render::SetLineMarks(marks_);
+  }
+  /// Capture again after Suspend().
+  auto Resume() -> void {
+    std::cout.flush();
+    std::cout.rdbuf(buf_.rdbuf());
+    render::SetLineMarks(true);
+  }
 
  private:
   const Shell &s_;
@@ -1631,22 +1643,28 @@ auto RunShell(Shell &s) -> std::expected<void, Error<ShellError>> {
       }
     }
 
+    // From here on, what the command prints is the pipe's to show.
+    // Before Dispatch, as in RunOneshot: a product's pre-dispatch hook
+    // runs inside it and has to be able to tell that its line is piped
+    // (render::LineMarksOn()), to refuse what a pipe cannot show.
+    std::optional<PipeCapture> capture;
+    if (!filters->empty()) {
+      capture.emplace(s, std::move(*filters), EffectivePager(s));
+    }
     auto result = Dispatch(s, *parsed);
     // Retry-on-timeout: if the transport timed out, offer one
     // interactive retry. Only prompts for prefix `Timeout` hints —
     // other transport failures (auth, codec) are not retryable.
     if (!result &&
         s.health.status == Shell::Health::Status::Timeout) {
-      if (render::ConfirmPrompt(
-              "request timed out — retry with the same command?",
-              std::cout, std::cin, s.caps)) {
-        result = Dispatch(s, *parsed);
-      }
-    }
-    // From here on, what the command prints is the pipe's to show.
-    std::optional<PipeCapture> capture;
-    if (!filters->empty()) {
-      capture.emplace(s, std::move(*filters), EffectivePager(s));
+      // The question is the operator's to answer, so it is asked at
+      // the terminal and not caught by the pipe.
+      if (capture) capture->Suspend();
+      const bool retry = render::ConfirmPrompt(
+          "request timed out — retry with the same command?", std::cout,
+          std::cin, s.caps);
+      if (capture) capture->Resume();
+      if (retry) result = Dispatch(s, *parsed);
     }
     const auto auto_pager =
         capture ? pager::PagerMode::Off : EffectivePager(s);

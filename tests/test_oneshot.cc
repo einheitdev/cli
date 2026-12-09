@@ -2,10 +2,18 @@
 /// @brief RunOneshot tests against a fake daemon.
 // Copyright (c) 2026 Einheit Networks
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <cstdlib>
+#include <filesystem>
+#include <functional>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -15,6 +23,7 @@
 #include "einheit/cli/command_tree.h"
 #include "einheit/cli/globals.h"
 #include "einheit/cli/protocol/envelope.h"
+#include "einheit/cli/render/line_marks.h"
 #include "einheit/cli/render/table.h"
 #include "einheit/cli/shell.h"
 #include "einheit/cli/transport/zmq_local.h"
@@ -479,6 +488,117 @@ TEST(RunOneshotPipes, ALockedSessionHasThePipesAndNoFiles) {
   }
   auto [none, why] = Piped(s, {"show", "status", "|", "sh", "-c", "id"});
   EXPECT_NE(why.find("never as a program"), std::string::npos) << why;
+}
+
+// -- the pre-dispatch hook and the pipe -------------------------------
+//
+// A product's pre-dispatch hook runs commands of its own, and some of
+// them cannot go through a pipe (f's `show log ... follow` never ends,
+// so a pipe would never show what it caught). The hook can only refuse
+// those if it can tell the line is piped, which it does by asking
+// render::LineMarksOn(): the capture has to be on before the hook runs,
+// at the prompt as in a one-shot.
+
+/// What the hook saw: the command's path and whether a pipe captured.
+using Seen = std::vector<std::pair<std::string, bool>>;
+
+auto RecordingHook(Seen &seen)
+    -> std::function<bool(Shell &, const ParsedCommand &)> {
+  return [&seen](Shell &, const ParsedCommand &parsed) {
+    seen.emplace_back(parsed.spec->path, render::LineMarksOn());
+    return false;
+  };
+}
+
+/// Sets an environment variable for its lifetime.
+class ScopedEnv {
+ public:
+  ScopedEnv(const char *name, const std::string &value) : name_(name) {
+    if (const char *old = std::getenv(name); old != nullptr) {
+      old_ = old;
+    }
+    ::setenv(name, value.c_str(), 1);
+  }
+  ~ScopedEnv() {
+    if (old_) {
+      ::setenv(name_.c_str(), old_->c_str(), 1);
+    } else {
+      ::unsetenv(name_.c_str());
+    }
+  }
+  ScopedEnv(const ScopedEnv &) = delete;
+  auto operator=(const ScopedEnv &) -> ScopedEnv & = delete;
+
+ private:
+  std::string name_;
+  std::optional<std::string> old_;
+};
+
+/// Run the interactive shell on `input` as its typed lines, with no
+/// terminal (so it reads std::cin a line at a time) and a HOME and
+/// history of its own.
+/// @returns What it printed.
+auto ShellOn(Shell &s, const std::string &input) -> std::string {
+  const auto home = std::filesystem::temp_directory_path() /
+                    ("einheit-test-shell-" + std::to_string(::getpid()));
+  std::filesystem::create_directories(home);
+  ScopedEnv home_env("HOME", home.string());
+  ScopedEnv history_env("EINHEIT_HISTORY_DIR", (home / "history").string());
+  // The line reader asks whether fd 0 is a terminal; under a person's
+  // `ctest` it may be one.
+  const int saved_stdin = ::dup(STDIN_FILENO);
+  const int null_fd = ::open("/dev/null", O_RDONLY);
+  ::dup2(null_fd, STDIN_FILENO);
+  ::close(null_fd);
+  std::istringstream lines(input);
+  std::streambuf *const saved_cin = std::cin.rdbuf(lines.rdbuf());
+  std::string out;
+  {
+    CoutCapture cap;
+    (void)RunShell(s);
+    out = cap.str();
+  }
+  std::cin.rdbuf(saved_cin);
+  ::dup2(saved_stdin, STDIN_FILENO);
+  ::close(saved_stdin);
+  std::filesystem::remove_all(home);
+  return out;
+}
+
+TEST(PreDispatchHook, SeesThePipeInAOneShot) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  Seen seen;
+  s.pre_dispatch = RecordingHook(seen);
+  auto [out, err] = Piped(s, {"show", "status", "|", "grep", "cli"});
+  EXPECT_TRUE(err.empty()) << err;
+  const auto err2 = Piped(s, {"show", "status"}).second;
+  EXPECT_TRUE(err2.empty()) << err2;
+  ASSERT_EQ(seen.size(), 2U);
+  EXPECT_EQ(seen[0], std::make_pair(std::string("show status"), true));
+  EXPECT_EQ(seen[1], std::make_pair(std::string("show status"), false));
+  EXPECT_FALSE(render::LineMarksOn());
+}
+
+TEST(PreDispatchHook, SeesThePipeAtThePrompt) {
+  auto daemon = OkDaemon();
+  auto [s, ok] = BuildShell(daemon, RoleGate::AdminOnly, true);
+  ASSERT_TRUE(ok);
+  s.caps = PipedCaps();
+  Seen seen;
+  s.pre_dispatch = RecordingHook(seen);
+  const auto out =
+      ShellOn(s, "show status | grep cli\nshow status\nexit\n");
+  ASSERT_GE(seen.size(), 2U) << out;
+  EXPECT_EQ(seen[0], std::make_pair(std::string("show status"), true))
+      << out;
+  EXPECT_EQ(seen[1], std::make_pair(std::string("show status"), false))
+      << out;
+  // And the pipe still showed what the command printed.
+  EXPECT_NE(out.find("1.2.3"), std::string::npos) << out;
+  EXPECT_FALSE(render::LineMarksOn());
 }
 
 }  // namespace einheit::cli::shell

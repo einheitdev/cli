@@ -9,15 +9,20 @@ parser, the filters and the pager's model; this covers the terminal.
 The binary is `einheit --confd`, a shell with a real config runtime in
 the same process, so `show schema` has a table to filter.
 
-  suite_pipes.py [path-to-einheit]
+  suite_pipes.py [path-to-einheit [path-to-einheit_hook_shell]]
 """
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from ptycli import Cli, main, plain  # noqa: E402
 
 BINARY = "build/einheit"
+# A shell whose product has a pre-dispatch hook (hook_shell.cc).
+HOOK_BINARY = "build/tests/einheit_hook_shell"
 
 # Switching to the alternate screen is what a full-screen pager does
 # first, and switching back is what it does last.
@@ -200,6 +205,48 @@ def locked_pages_long_output_in_the_builtin_pager(s):
     cli.close()
 
 
+def a_hook_sees_the_pipe_at_the_prompt(s):
+  # A product's pre-dispatch hook runs before the shell dispatches, and
+  # has to see the pipe already capturing: f refuses `show log ...
+  # follow | grep x` there, because a follow never ends and a pipe
+  # shows what it caught at the end.
+  if not os.path.exists(HOOK_BINARY):
+    s.skip("a hook sees the pipe at the prompt", f"no {HOOK_BINARY}")
+    return
+  cli = Cli(HOOK_BINARY)
+  try:
+    out = plain(cli.run("probe | grep probe"))
+    s.check("at the prompt the hook sees the pipe",
+            "probe: piped" in out and "not piped" not in out, out)
+    out = plain(cli.run("probe | count"))
+    s.check("and what it printed is the pipe's", "1 line" in out, out)
+    out = plain(cli.run("probe"))
+    s.check("and no pipe without a |", "probe: not piped" in out, out)
+  finally:
+    cli.close()
+
+
+def a_hook_sees_the_pipe_in_a_one_shot(s):
+  if not os.path.exists(HOOK_BINARY):
+    s.skip("a hook sees the pipe in a one-shot", f"no {HOOK_BINARY}")
+    return
+  home = tempfile.mkdtemp(prefix="ptycli-home-")
+  try:
+    env = dict(os.environ, HOME=home)
+    piped = subprocess.run(
+        [HOOK_BINARY, "probe", "|", "grep", "probe"], env=env,
+        capture_output=True, text=True, timeout=20, check=False)
+    s.check("in a one-shot the hook sees the pipe",
+            "probe: piped" in piped.stdout, piped.stdout + piped.stderr)
+    bare = subprocess.run(
+        [HOOK_BINARY, "probe"], env=env, capture_output=True, text=True,
+        timeout=20, check=False)
+    s.check("and no pipe without a |",
+            "probe: not piped" in bare.stdout, bare.stdout + bare.stderr)
+  finally:
+    shutil.rmtree(home, ignore_errors=True)
+
+
 CASES = [
     grep_keeps_the_header_and_filters_the_rows,
     a_quoted_bar_is_part_of_the_pattern,
@@ -211,9 +258,13 @@ CASES = [
     more_prints_what_fits,
     a_dumb_terminal_gets_the_text,
     locked_pages_long_output_in_the_builtin_pager,
+    a_hook_sees_the_pipe_at_the_prompt,
+    a_hook_sees_the_pipe_in_a_one_shot,
 ]
 
 if __name__ == "__main__":
   if len(sys.argv) > 1:
     BINARY = sys.argv[1]
+  if len(sys.argv) > 2:
+    HOOK_BINARY = sys.argv[2]
   sys.exit(main("pipes-pty", CASES, BINARY))

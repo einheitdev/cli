@@ -147,10 +147,18 @@ if(Python3_FOUND AND TARGET einheit)
   set_tests_properties(PtyEditLock PROPERTIES TIMEOUT 300)
   # Output pipes and the built-in pager: a key press after a `|`, a
   # pager that takes the screen and gives it back, Ctrl-C inside it.
+  # A product's pre-dispatch hook has to see that its line is piped,
+  # at the prompt as in a one-shot; `einheit` has no hook, so the suite
+  # drives this shell for that.
+  add_executable(einheit_hook_shell pty/hook_shell.cc)
+  target_include_directories(einheit_hook_shell
+    PRIVATE ${PROJECT_SOURCE_DIR})
+  target_link_libraries(einheit_hook_shell PRIVATE einheit_cli)
   add_test(NAME PtyPipes
     COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/pty/suite_pipes.py
-            $<TARGET_FILE:einheit>)
+            $<TARGET_FILE:einheit>
+            $<TARGET_FILE:einheit_hook_shell>)
   set_tests_properties(PtyPipes PROPERTIES TIMEOUT 300)
   # RUN_SERIAL, and not as a convenience. Both suites drive real
   # terminals and decide when a command has finished by watching for
